@@ -171,5 +171,16 @@ kernel_bootstrap 之后改成 boot-arg `mh2lm_reset=<步骤名>`，只改 ramdis
 - 修复：`mkadt.py` 节点改名 `intc`（xnu 的 `pe_fiq.c` 读 `/arm-io/gic` 只在 `HAS_GIC_V3` 下编译，BCM2837 不开，内核里没有这个字符串）。
 - 验证：新 ADT、不加 `armcpu-skip-gic`，`mh2lm_reset=bsd_init_entry` 3 s 正常重启。
 
-### 另一个待解决的问题
-内核从头到尾没有画出过任何文字（`-v`、PE_init_printf(TRUE) 都过了），所以 panic 也看不到。修完根因 2 后单独查。
+### 屏幕不出字：DarwinBoot 的 v_display 固定为 1（已修，已验证）
+- xnu（arm）不解析 `-v`；`PE_create_console()` 只看 boot_args `Video.v_display`：非 0 → `kPEGraphicsMode`，
+  `vcattach()` 不回放消息缓冲区，`kPEAcquireScreen` 时 `gc_enable(FALSE)`。iBoot 带 `-v` 时把它置 0。
+- DarwinBoot `BootVideo.h` 固定 `Video[1] = 1`。修复：`ci/0020-darwinboot-verbose-text-console.patch`（有 `-v` 时置 0）。
+- 验证（2026-10-31，k8796t + /arm-io/intc ADT，无 mh2lm_reset）：屏幕滚出内核日志，
+  `Darwin Kernel Version 22.6.0 ...`、`corecrypto_kext_start ... successfully`、`MAC Framework successfully initialized`、
+  lo0 ifnet attach，最后停在等 `rd=ufsroot0` 根设备（M3 不需要根文件系统，见下）。
+
+### M3 结论
+内核入口、早期启动、IOKit 平台匹配、BSD 初始化（挂根之前）全部走通，屏幕打印出内核版本 → **M3 完成**。
+停在 `setconf()` → `IOFindBSDRoot()` 等 `ufsroot0`：本内核没有 UFS 驱动和 HFS，属于 M4。
+已知但不阻塞：`IOCPUInterruptController: not registry member at registerService()`（ArmCpu 的控制器没 attach 到
+服务平面就 registerService；`registerInterruptController()` 照常执行，中断正常）；ADT 的 firmware-version 还是 ios-sweet 的 `sweet-shim`。

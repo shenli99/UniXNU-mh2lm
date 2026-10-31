@@ -128,3 +128,10 @@ python3 unixnu payload --kernel /tmp/k8796/mach.development.bcm2837.unstripped \
 → `iokit_matching_started` → … → `bsd_init_entry` → `bsd_init()` → `bsd_init_done`。
 `bsd_init()` 里原有的 `bsd_init_kprintf("calling xxx\n")`（35 处）也都是步骤名；boot-arg 里空格写成 `_`、末尾换行忽略，
 例如 `mh2lm_reset=calling_vfsinit`、`mh2lm_reset=calling_setconf`、`mh2lm_reset=vfs_mountroot`。
+
+## 0020-darwinboot-verbose-text-console.patch（固件侧，对 UniXNU-src）
+DarwinBoot 固定把 boot_args `Video.v_display` 写成 1，xnu（arm）不解析 `-v`，只看这个字段：
+1 → 图形模式，文本控制台不开、消息缓冲区不回放，屏幕上永远没有字。
+补丁照 iBoot 的做法：命令行里有 `-v` 时 `v_display = 0`（文本模式）。
+用法：在 UniXNU-src 根目录 `patch -p1 < ci/0020-darwinboot-verbose-text-console.patch`，再重编 Mu 固件。
+基线：drivers/DarwinBoot 3325e35。
