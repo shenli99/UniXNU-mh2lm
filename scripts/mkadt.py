@@ -85,12 +85,14 @@ def empty_nvram_proxy():
 
 
 def build(seed=None, qemu=False, highmem=False, device='sweet', dram_size=None, owned_memory_size=None,
-          gic_node='intc'):
+          gic_node='intc', ramdisk_slot=False):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py).
     dram_size overrides the profile's kernel RAM size (e.g. 0x180000000 on an 8 GB guacamole).
     owned_memory_size emits /chosen/darwinboot-memory-size for the contiguous kernel window.
     gic_node names the GIC under /arm-io: 'intc' for UniXNU's ArmCpu (4K line), 'gic' for the
-    sweet/guacamole 16K kernel (pe_fiq.c with HAS_GIC_V3 reads /arm-io/gic)."""
+    sweet/guacamole 16K kernel (pe_fiq.c with HAS_GIC_V3 reads /arm-io/gic).
+    ramdisk_slot adds an empty /chosen/memory-map RAMDisk = <0 0>; DarwinBoot fills it with the
+    address and size of the entry's initrd and refuses an initrd without the slot."""
     if owned_memory_size is not None and (
             not 0x10000000 <= owned_memory_size <= 0x200000000 or owned_memory_size & 0x1FFFFF):
         raise SystemExit('owned-memory-size must be 256 MiB..8 GiB in 2 MiB steps')
@@ -145,7 +147,7 @@ def build(seed=None, qemu=False, highmem=False, device='sweet', dram_size=None, 
         ('effective-security-mode-sep', u32(1)),
         # ArmDTPlatform::hasNVRAMProxy() requires these (see empty_nvram_proxy).
         *empty_nvram_proxy(),
-    ], [node('memory-map', [ph()]),
+    ], [node('memory-map', [ph()] + ([('RAMDisk', u64(0, 0))] if ramdisk_slot else [])),
         # Local boot policy (kern_csr.c): SIP relaxed like `csrutil disable`
         # (lp-sip0: untrusted kexts, unrestricted FS, task_for_pid, kernel
         # debugger, dtrace, nvram), lp-sip1: unauthenticated (unsealed) root.
@@ -284,6 +286,8 @@ if __name__ == '__main__':
                     help='DarwinBoot contiguous window in bytes (256 MiB..8 GiB, 2 MiB steps)')
     ap.add_argument('--gic-node', default='intc', choices=('intc', 'gic'),
                     help="GIC node name under /arm-io: intc (UniXNU ArmCpu, 4K) or gic (sweet-line 16K kernel)")
+    ap.add_argument('--ramdisk-slot', action='store_true',
+                    help='empty /chosen/memory-map RAMDisk for DarwinBoot to fill (boot with rd=md0)')
     ap.add_argument('--dump', action='store_true')
     args = ap.parse_args()
     if args.dump and os.path.exists(args.out):
@@ -296,7 +300,7 @@ if __name__ == '__main__':
         sys.exit(0)
     root = build(qemu=args.qemu, highmem=args.highmem, device=args.device,
                  dram_size=args.dram_size, owned_memory_size=args.owned_memory_size,
-                 gic_node=args.gic_node)
+                 gic_node=args.gic_node, ramdisk_slot=args.ramdisk_slot)
     blob = adt.serialize(root)
     open(args.out, 'wb').write(blob)
     if args.dump:
