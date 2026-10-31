@@ -84,10 +84,13 @@ def empty_nvram_proxy():
             ('nvram-proxy-data', bytes(image))]
 
 
-def build(seed=None, qemu=False, highmem=False, device='sweet', dram_size=None, owned_memory_size=None):
+def build(seed=None, qemu=False, highmem=False, device='sweet', dram_size=None, owned_memory_size=None,
+          gic_node='intc'):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py).
     dram_size overrides the profile's kernel RAM size (e.g. 0x180000000 on an 8 GB guacamole).
-    owned_memory_size emits /chosen/darwinboot-memory-size for the contiguous kernel window."""
+    owned_memory_size emits /chosen/darwinboot-memory-size for the contiguous kernel window.
+    gic_node names the GIC under /arm-io: 'intc' for UniXNU's ArmCpu (4K line), 'gic' for the
+    sweet/guacamole 16K kernel (pe_fiq.c with HAS_GIC_V3 reads /arm-io/gic)."""
     if owned_memory_size is not None and (
             not 0x10000000 <= owned_memory_size <= 0x200000000 or owned_memory_size & 0x1FFFFF):
         raise SystemExit('owned-memory-size must be 256 MiB..8 GiB in 2 MiB steps')
@@ -182,8 +185,9 @@ def build(seed=None, qemu=False, highmem=False, device='sweet', dram_size=None, 
     # ArmCpu (drivers/ArmCpu: mapGic) looks the GIC up as /arm-io/intc, like the sheng ADT. As 'gic' the
     # lookup failed, ArmCpu never registered the boot CPU, ml_set_max_cpus() was never called and
     # kperf_init_early() waited for ever in ml_wait_max_cpus() (2026-10-31 bisection). xnu's pe_fiq.c
-    # reads /arm-io/gic only with HAS_GIC_V3, which the BCM2837 config does not set.
-    gic = node('intc', [
+    # reads /arm-io/gic only with HAS_GIC_V3, which the BCM2837 config does not set; the 16K
+    # sweet-line kernel (MACHINE_CONFIG=MH2LM) sets it, so that build needs --gic-node gic.
+    gic = node(gic_node, [
         ph(),
         ('compatible', cstr('arm,gic-v3')),
         ('interrupt-controller', b''),
@@ -278,6 +282,8 @@ if __name__ == '__main__':
                     help='override the kernel RAM size, e.g. 0x180000000 for an 8 GB guacamole')
     ap.add_argument('--owned-memory-size', type=lambda s: int(s, 0), default=None,
                     help='DarwinBoot contiguous window in bytes (256 MiB..8 GiB, 2 MiB steps)')
+    ap.add_argument('--gic-node', default='intc', choices=('intc', 'gic'),
+                    help="GIC node name under /arm-io: intc (UniXNU ArmCpu, 4K) or gic (sweet-line 16K kernel)")
     ap.add_argument('--dump', action='store_true')
     args = ap.parse_args()
     if args.dump and os.path.exists(args.out):
@@ -289,7 +295,8 @@ if __name__ == '__main__':
         print(f'{args.out}: {len(blob)} bytes (existing file, not rebuilt)', file=sys.stderr)
         sys.exit(0)
     root = build(qemu=args.qemu, highmem=args.highmem, device=args.device,
-                 dram_size=args.dram_size, owned_memory_size=args.owned_memory_size)
+                 dram_size=args.dram_size, owned_memory_size=args.owned_memory_size,
+                 gic_node=args.gic_node)
     blob = adt.serialize(root)
     open(args.out, 'wb').write(blob)
     if args.dump:

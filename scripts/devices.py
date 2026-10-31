@@ -106,7 +106,9 @@ DEVICES = {
         # 数值（已在 android-mh2lm.dtb 里核对：gic@17a00000、timer@17c20000、ufshc@1d84000）。
         # 显示与内存布局来自 mh2lm 自己的数据，见每项注释。
         'name': 'LG G8X ThinQ (mh2lm, SM8150)',
-        'board_compat': 'qcom,sm8150',      # TODO(verify): 根节点只写了 qcom,sm8150
+        # 根 compatible 里的板级名。16K 内核（ios-mh2lm 0103）的 SweetPlatformExpert 按它匹配；
+        # 4K 线的 ArmDTPlatform 按节点名 device-tree 匹配，不看这一项。
+        'board_compat': 'lge,mh2lm',
         'soc_compat': 'qcom,sm8150',
         # TODO(verify): 内核可管理 RAM。目前取 mh2lm 内存映射里 0xC4000000 起的那段；
         # 真机 /memory 由 ABL 填，需要在 UEFI 里打印一份再定。
