@@ -179,7 +179,11 @@ def build(seed=None, qemu=False, highmem=False, device='sweet', dram_size=None, 
     cpus = node('cpus', [ph(), ('#address-cells', u32(1)),
                          ('#size-cells', u32(0))], cpu_nodes)
 
-    gic = node('gic', [
+    # ArmCpu (drivers/ArmCpu: mapGic) looks the GIC up as /arm-io/intc, like the sheng ADT. As 'gic' the
+    # lookup failed, ArmCpu never registered the boot CPU, ml_set_max_cpus() was never called and
+    # kperf_init_early() waited for ever in ml_wait_max_cpus() (2026-10-31 bisection). xnu's pe_fiq.c
+    # reads /arm-io/gic only with HAS_GIC_V3, which the BCM2837 config does not set.
+    gic = node('intc', [
         ph(),
         ('compatible', cstr('arm,gic-v3')),
         ('interrupt-controller', b''),

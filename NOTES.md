@@ -115,7 +115,7 @@ M2 的验收只是 `DARWINBOOT: inputs validated; exiting boot services`。
 - 待办：为了留下"日志证据"，给 DarwinBoot 加一个可选的 handoff 前 stall（几秒），让屏幕上的
   `DARWINBOOT: inputs validated; exiting boot services` 能被拍到；之后 M2 就可以正式勾掉，进入真内核（云端）。
 
-## 2026-10-31：M3 卡点的两个根因（探针二分）
+## 2026-10-31：M3 卡点的根因（探针二分）
 
 方法：`ci/0019` 里的 `patches/xnu/zzzz-mh2lm-early-boot-probes.patch`（用法见 `ci/README.md`）。
 MMU 开之前画色带；之后用"等 3 s → PSCI SYSTEM_RESET"当信号（3 s 正常重启进 Android = 走到了；卡住/watchdog bite = 没走到）。
@@ -131,7 +131,7 @@ kernel_bootstrap 之后改成 boot-arg `mh2lm_reset=<步骤名>`，只改 ramdis
   类型写成了 `Conv`，DXE 分配器在 ramdisk 驱动认领之前就把这些页分配/释放过。
 - 修复：改成 `BsData`（Mu-Silicium 分支 `mh2lm-dtb-window`，e84e094）。验证：0xAF 计数 0，arm_init 处 = 0xD10343FF。
 
-### 根因 2：源码 corecrypto 注册晚于第一次 SHA1 调用（修复待验证）
+### 根因 2：源码 corecrypto 注册晚于第一次 SHA1 调用（已修，已验证）
 - 二分路径：arm_init 全过 → kernel_bootstrap 主线程全过 → bootstrap 线程 `PE_init_iokit()` → `InitIOKit()` 过 →
   `ConfigureIOKit()` → `IOPlatformExpertDevice::configureDefaults()` → createNVRAM 过、serial 过 → **`generatePlatformUUID()` 卡住**。
 - `generatePlatformUUID()` 用 `/chosen` 的 `unique-chip-id` + `chip-id` 算 SHA1 → `SHA1Init` 解引用 `g_crypto_funcs`。
@@ -151,7 +151,7 @@ kernel_bootstrap 之后改成 boot-arg `mh2lm_reset=<步骤名>`，只改 ramdis
 - **验证（2026-10-31）**：k8796r（CFLAGS_EXTRA 生效）+ 本地封 HMAC，`mh2lm_reset=pe_uuid_done` 3 s 正常重启 → 根因 2 修复确认。
   CI 的封 HMAC 步骤被跳过（`grep -qa` 在 macOS runner 上对 20 MB 内核误判），改成 python 字节查找；未封则 FIPS POST 失败。
 
-### 根因 3：trust cache runtime 需要 AMFI/Image4 接口（已改 defconfig，待验证）
+### 根因 3：trust cache runtime 需要 AMFI/Image4 接口（已修，已验证）
 - 二分：`trust_cache_init` 日志过，`OSKextRemoveKextBootstrap` 日志没到；中间只有 `trust_cache_runtime_init()`、
   `load_static_trust_cache()`、`STARTUP_SUB_LOCKDOWN`（8796 里没有 LOCKDOWN 启动项）。
 - `trust_cache_runtime_init()`（bsd/kern/kern_trustcache.c:67）：`img4if == NULL` → `panic("image4 interface not available")`，
@@ -159,6 +159,17 @@ kernel_bootstrap 之后改成 boot-arg `mh2lm_reset=<步骤名>`，只改 ramdis
   我们是纯源码内核，两者都是 NULL → panic → 看不到 → 卡住。
 - `native-trust-cache-runtime.patch` 让 BCM2837 在 `XNU_NATIVE_TRUST_CACHE=1` 时也跑这段（给 prelinked 的 iPadOS 配置用）。
   修复：`configs/mh2lm_defconfig` 关掉 `CONFIG_XNU_TRUST_CACHE_RUNTIME`（BCM2837 回到原版：不初始化 trust cache runtime）。
+
+  验证：k8796s，`mh2lm_reset=PE_lockdown_iokit` 3 s 正常重启；k8796t `iokit_matching_started` 也通过。
+
+### 根因 4：ADT 的 GIC 节点名不对，ArmCpu 不注册启动核（已修，已验证）
+- 二分：`PE_lockdown_iokit` 过，`kernel_bootstrap_thread` 卡在 `kperf_init_early()` → `ml_wait_max_cpus()`（无超时睡眠）。
+- 本内核里只有 `IOCPUInterruptController::initCPUInterruptController()` 会调 `ml_set_max_cpus()`，它由 ArmCpu 的启动核路径调用。
+- ArmCpu `prepareGic()` → `mapGic()` 用 `IORegistryEntry::fromPath("/arm-io/intc", gIODTPlane)` 找 GIC（sheng ADT 也叫 `intc`）；
+  我们的 `scripts/mkadt.py` 照 ios-sweet 叫 `gic` → 找不到 → ArmCpu 提前返回 → 永远等 max_cpus。
+- 对照：`armcpu-skip-gic=1 mh2lm_reset=bsd_init_entry` 3 s 正常重启。
+- 修复：`mkadt.py` 节点改名 `intc`（xnu 的 `pe_fiq.c` 读 `/arm-io/gic` 只在 `HAS_GIC_V3` 下编译，BCM2837 不开，内核里没有这个字符串）。
+- 验证：新 ADT、不加 `armcpu-skip-gic`，`mh2lm_reset=bsd_init_entry` 3 s 正常重启。
 
 ### 另一个待解决的问题
 内核从头到尾没有画出过任何文字（`-v`、PE_init_printf(TRUE) 都过了），所以 panic 也看不到。修完根因 2 后单独查。
