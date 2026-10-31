@@ -184,3 +184,11 @@ kernel_bootstrap 之后改成 boot-arg `mh2lm_reset=<步骤名>`，只改 ramdis
 停在 `setconf()` → `IOFindBSDRoot()` 等 `ufsroot0`：本内核没有 UFS 驱动和 HFS，属于 M4。
 已知但不阻塞：`IOCPUInterruptController: not registry member at registerService()`（ArmCpu 的控制器没 attach 到
 服务平面就 registerService；`registerInterruptController()` 照常执行，中断正常）；ADT 的 firmware-version 还是 ios-sweet 的 `sweet-shim`。
+
+## M4 第一段：16K 内核用户态（已验证）
+- 内核：shenli99/ios-mh2lm `bce8a8a`（ios-guacamole + 0103 MH2LM），ADT `mkadt.py --gic-node gic --ramdisk-slot`。
+- 存储：`rd=ufsroot0` 时 SWEET UFS 只读找到 userdata（102373 MiB），HFS+ 拒绝 Android 文件系统（error 19），符合预期。
+- 用户态：DarwinBoot 内存盘（toml `initrd`）+ 8 MiB HFS+ 测试卷（guestfish 写入）+ `rd=md0` →
+  sweet-init 作为 PID 1 运行，`SWEET init: still alive` 持续输出。
+- mockfs 在 16K 内核下要求内存盘是 16K 的整数倍（否则 mockfs_blockmap 越界）。
+- 详细记录：evidence/p4-16k-kernel/README.md。
