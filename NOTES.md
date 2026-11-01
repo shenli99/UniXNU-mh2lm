@@ -192,3 +192,11 @@ kernel_bootstrap 之后改成 boot-arg `mh2lm_reset=<步骤名>`，只改 ramdis
   sweet-init 作为 PID 1 运行，`SWEET init: still alive` 持续输出。
 - mockfs 在 16K 内核下要求内存盘是 16K 的整数倍（否则 mockfs_blockmap 越界）。
 - 详细记录：evidence/p4-16k-kernel/README.md。
+
+## M4：iOS 16.7.16 锁屏（2026-11-01）
+- 16K 内核（ios-mh2lm bce8a8a）+ ADT `--gic-node gic --owned-memory-size 0xc0000000`（不设时 DarwinBoot 只给 256 MiB，iOS 会内存耗尽卡死）。
+- 根卷：ios-mh2lm `tools/mkiosroot.sh` + `tools/sweet-root-tweaks.py`（v2），写到 userdata（稀疏镜像，`fastboot -S 512M`）。
+- boot_a/boot_b 都刷了 boot-persist.img（默认 U 盘模式，第二项 iOS）：手机一旦进 Android 就会擦掉 userdata。
+- 首次开机 lsd 重建 LaunchServices 数据库要十几分钟，SpringBoard 在此期间不画界面。
+- 读日志：U 盘模式 + Windows `pull-log.ps1`（usbipd 到 WSL 不可用）。
+- 详细：evidence/p4-16k-kernel/README.md。下一步：触摸、按键。
