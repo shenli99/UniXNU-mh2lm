@@ -50,7 +50,7 @@ findings = [
   "Apple never released source for iOS 16's xnu-8796.142.1 kernelcache, so stock-kernelcache prelink cannot pair with open-source xnu-8796.141.3. A 16 KiB monolithic kernel embedding libpthread, HFS+, IOHIDFamily, BearSSL, and native SM8150 drivers runs stock iPhone X iOS 16.7.16 userspace cleanly.",
   "Third-party upstream sources (libpthread-514.100.2, hfs-627.100.6, IOHIDFamily-1915.140.3, BearSSL, hakios-metal) are pinned by immutable commit SHA in feeds.toml and staged by scripts/stage-oss-sources.py rather than vendored directly into this repository.",
   "All 27 layered patches replay onto staged xnu-8796.141.3 with 5441/5441 non-SDK files byte-identical to shenli99/ios-mh2lm full-source commit 47a6e6b1c8130890ddfdc3aad4b88422af288571.",
-  ".github/workflows/build-linux.yml verifies dts/mh2lm.dts, replays all 27 XNU patches + hakios-metal patch, and compiles DEVELOPMENT ARM64 MH2LM on ubuntu-latest using UniXNU's open-source Linux Mach-O toolchain and a 100% open-source fakeroot.",
+  ".github/workflows/build-linux.yml verifies dts/mh2lm.dts, replays all 27 XNU patches + hakios-metal patch, installs UniXNU's open-source Linux Mach-O toolchain, rebuilds adaptive iig with patches/toolchain/0001-iig-port-auto-iorpc.patch (so xnu-8796 compiles without IORPC.kernelContent), and compiles DEVELOPMENT ARM64 MH2LM on ubuntu-latest with a 100% open-source fakeroot.",
 ]
 completion = [
   "feeds.toml, board.toml, os-profiles/ios-16.7.16-20H392/profile.toml, and patches/xnu/series resolve cleanly and pass porting-record validation.",
@@ -633,6 +633,8 @@ paths = [
   "scripts/mkpayload.py",
   "scripts/build-local-linux.sh",
   "scripts/build-linux-kernel.py",
+  "scripts/patch-linux-iig.py",
+  "patches/toolchain/*",
   "scripts/check-exports.py",
   "scripts/base-d22ap.adt",
   "scripts/__pycache__/*",
@@ -654,6 +656,7 @@ procedure = [
 findings = [
   "Local Linux cross-compile turnaround is 4-15 seconds incremental while reproducing the full 16 KiB monolithic MH2LM Mach-O kernel.",
   "scripts/build-linux-kernel.py builds DEVELOPMENT ARM64 MH2LM completely from open-source feeds (AvailabilityVersions, libplatform, libdispatch, Libc, compiler-rt, UniXNU TargetConditionals.h) on Linux without any macOS SDK, producing a 17,880,760-byte ARMv8.2-A kernel in 54.1s clean with NO_KEXTD=1 and zero PAUTH/RCPC/RCPC2 instructions in __TEXT_EXEC.",
+  "scripts/patch-linux-iig.py + patches/toolchain/0001-iig-port-auto-iorpc.patch rebuilds Nyktis/iig-port on top of UniXNU's setup-toolchain.py so one adaptive iig binary auto-detects struct IORPC.kernelContent for xnu-8796 vs xnu-10063+.",
   "Apple IPSW, kernelcache, DeviceTree, and base-d22ap.adt remain excluded from git and are verified by SHA-256 on the host.",
 ]
 completion = [

@@ -1,0 +1,492 @@
+Subject: [PATCH] iig-port: auto-detect struct IORPC.kernelContent for xnu-8796 & xnu-10063+
+
+Applies on top of Nyktis/iig-port @ ea6d147d668ca15d490da638012243fcd705f30d
+after UniXNU/scripts/linux/iig-port-darwin-target.patch.
+
+Upstream iig-port unconditionally emits .kernelContent in generated IORPC
+initializers (present in xnu-10063+ but absent in xnu-8796.141.3). This patch
+inspects struct IORPC in IORPC.h (or honors UNIXNU_IIG_KERNEL_CONTENT=0|1) so
+one iig binary works cleanly across both xnu-8796 and xnu-10063+.
+---
+--- a/iig.cpp
++++ b/iig.cpp
+@@ -102,8 +102,74 @@
+ 	std::vector<ClassInfo> classes;
+ 	std::vector<MethodInfo> loose_methods;
+ 	std::map<std::string, std::vector<std::string>> includes;
++	bool saw_iorpc_struct = false;
++	bool iorpc_has_kernel_content = true;
+ };
+ 
++bool detect_iorpc_kernel_content(const Options &opt, bool *saw_iorpc)
++{
++	std::vector<std::string> candidates;
++	std::size_t slash = opt.def.rfind('/');
++	if (slash != std::string::npos) {
++		candidates.push_back(opt.def.substr(0, slash) + "/IORPC.h");
++	}
++	for (std::size_t i = 0; i < opt.clang_args.size(); ++i) {
++		const std::string &arg = opt.clang_args[i];
++		std::string dir;
++		if (arg == "-I" && i + 1 < opt.clang_args.size()) {
++			dir = opt.clang_args[++i];
++		} else if (arg.rfind("-I", 0) == 0 && arg.size() > 2) {
++			dir = arg.substr(2);
++		} else if (arg == "-isysroot" && i + 1 < opt.clang_args.size()) {
++			std::string sdk = opt.clang_args[++i];
++			candidates.push_back(sdk + "/System/Library/Frameworks/Kernel.framework/Headers/DriverKit/IORPC.h");
++			candidates.push_back(sdk + "/System/Library/Frameworks/DriverKit.framework/Headers/IORPC.h");
++			continue;
++		} else {
++			continue;
++		}
++		candidates.push_back(dir + "/DriverKit/IORPC.h");
++		candidates.push_back(dir + "/IOKit/IORPC.h");
++	}
++	for (const std::string &path : candidates) {
++		std::ifstream in(path);
++		if (!in.is_open()) {
++			continue;
++		}
++		std::ostringstream ss;
++		ss << in.rdbuf();
++		std::string content = ss.str();
++		std::size_t pos = content.find("struct IORPC {");
++		if (pos == std::string::npos) {
++			pos = content.find("struct IORPC\n{");
++		}
++		if (pos == std::string::npos) {
++			continue;
++		}
++		std::size_t end = content.find("};", pos);
++		if (end == std::string::npos) {
++			continue;
++		}
++		*saw_iorpc = true;
++		return content.substr(pos, end - pos).find("kernelContent") != std::string::npos;
++	}
++	*saw_iorpc = false;
++	return true;
++}
++
++bool use_kernel_content(const ParseState &state)
++{
++	if (const char *env = std::getenv("UNIXNU_IIG_KERNEL_CONTENT")) {
++		if (std::string(env) == "0") {
++			return false;
++		}
++		if (std::string(env) == "1") {
++			return true;
++		}
++	}
++	return state.saw_iorpc_struct ? state.iorpc_has_kernel_content : true;
++}
++
+ std::string declaration_param_type(
+     const std::map<std::string, const ClassInfo *> &classes,
+     const MethodInfo::ParamInfo &param);
+@@ -1311,12 +1377,26 @@
+ CXChildVisitResult collect_tu(CXCursor cursor, CXCursor, CXClientData data)
+ {
+ 	auto *state = static_cast<ParseState *>(data);
++	CXCursorKind kind = clang_getCursorKind(cursor);
++	if (kind == CXCursor_StructDecl && clang_isCursorDefinition(cursor) &&
++	    to_string(clang_getCursorSpelling(cursor)) == "IORPC") {
++		bool found_kernel_content = false;
++		clang_visitChildren(cursor, [](CXCursor child, CXCursor, CXClientData d) {
++			if (clang_getCursorKind(child) == CXCursor_FieldDecl &&
++			    to_string(clang_getCursorSpelling(child)) == "kernelContent") {
++				*static_cast<bool *>(d) = true;
++				return CXChildVisit_Break;
++			}
++			return CXChildVisit_Continue;
++		}, &found_kernel_content);
++		state->saw_iorpc_struct = true;
++		state->iorpc_has_kernel_content = found_kernel_content;
++	}
+ 	bool from_main = clang_Location_isFromMainFile(clang_getCursorLocation(cursor));
+ 	std::string file = cursor_file(cursor);
+ 	if (!from_main && !has_suffix(file, ".iig")) {
+ 		return CXChildVisit_Continue;
+ 	}
+-	CXCursorKind kind = clang_getCursorKind(cursor);
+ 	if (kind == CXCursor_ClassDecl || kind == CXCursor_StructDecl) {
+ 		std::string name = to_string(clang_getCursorSpelling(cursor));
+ 		if (name.empty()) {
+@@ -1506,6 +1586,8 @@
+ 
+ 	CXFile main = clang_getFile(tu, opt.def.c_str());
+ 	state->main_file = main ? to_string(clang_getFileName(main)) : opt.def;
++	state->iorpc_has_kernel_content = detect_iorpc_kernel_content(opt,
++	    &state->saw_iorpc_struct);
+ 	clang_visitChildren(clang_getTranslationUnitCursor(tu), collect_tu, state);
+ 	clang_getInclusions(tu, inclusion_visitor, state);
+ 	add_direct_iig_includes(opt, state);
+@@ -3087,7 +3169,7 @@
+ 
+ void write_impl_rpc_types_for_method(std::ostringstream &out,
+     const std::map<std::string, const ClassInfo *> &classes,
+-    const ClassInfo &klass, const MethodInfo &method)
++    const ClassInfo &klass, const MethodInfo &method, bool kernel_content)
+ {
+ 	std::string prefix = klass.name + "_" + method.name;
+ 	unsigned msg_refs = 1 + rpc_object_ref_count(classes, method.params, false);
+@@ -3144,17 +3226,24 @@
+ 	out << "    const IORPC rpc;\n";
+ 	out << "    struct\n";
+ 	out << "    {\n";
+-	out << "#ifdef KERNEL\n";
+-	out << "        const struct " << prefix << "_Msg * message;\n";
+-	out << "#else /* KERNEL */\n";
+-	out << "        const struct " << prefix << "_Msg_With_Content * message;\n";
+-	out << "#endif /* KERNEL */\n";
+-	out << "        struct " << prefix << "_Rpl_With_Content       * reply;\n";
+-	out << "        uint32_t sendSize;\n";
+-	out << "        uint32_t replySize;\n";
+-	out << "#ifdef KERNEL\n";
+-	out << "        const struct " << prefix << "_Msg_Content * kernelContent;\n";
+-	out << "#endif /* KERNEL */\n";
++	if (kernel_content) {
++		out << "#ifdef KERNEL\n";
++		out << "        const struct " << prefix << "_Msg * message;\n";
++		out << "#else /* KERNEL */\n";
++		out << "        const struct " << prefix << "_Msg_With_Content * message;\n";
++		out << "#endif /* KERNEL */\n";
++		out << "        struct " << prefix << "_Rpl_With_Content       * reply;\n";
++		out << "        uint32_t sendSize;\n";
++		out << "        uint32_t replySize;\n";
++		out << "#ifdef KERNEL\n";
++		out << "        const struct " << prefix << "_Msg_Content * kernelContent;\n";
++		out << "#endif /* KERNEL */\n";
++	} else {
++		out << "        const struct " << prefix << "_Msg_With_Content * message;\n";
++		out << "        struct " << prefix << "_Rpl_With_Content       * reply;\n";
++		out << "        uint32_t sendSize;\n";
++		out << "        uint32_t replySize;\n";
++	}
+ 	out << "    };\n";
+ 	out << "} " << prefix << "_Invocation;\n";
+ }
+@@ -3162,13 +3251,15 @@
+ void write_impl_rpc_types(std::ostringstream &out, const ParseState &state)
+ {
+ 	std::map<std::string, const ClassInfo *> classes = class_map(state);
++	bool kernel_content = use_kernel_content(state);
+ 	for (const ClassInfo *klass : generated_main_classes(state)) {
+ 		for (const MethodInfo *method : rpc_methods_for_class(state, *klass)) {
+ 			if (method_has_type_annotation(*method) ||
+ 			    method_overrides_rpc_root(classes, *klass, *method)) {
+ 				continue;
+ 			}
+-			write_impl_rpc_types_for_method(out, classes, *klass, *method);
++			write_impl_rpc_types_for_method(out, classes, *klass, *method,
++			    kernel_content);
+ 		}
+ 	}
+ }
+@@ -3525,12 +3616,17 @@
+ 	std::vector<const MethodInfo *> methods = generated_methods_for_class(state, klass);
+ 	std::vector<const MethodInfo *> rpc_methods = rpc_methods_for_class(state, klass);
+ 	std::set<std::string> typed_targets = typed_action_target_names(methods);
++	bool kernel_content = use_kernel_content(state);
+ 
+-	out << "#ifdef KERNEL\n";
+-	out << "#define MESSAGE_CONTENT(__field) (messageContent->__field)\n";
+-	out << "#else /* KERNEL */\n";
+-	out << "#define MESSAGE_CONTENT(__field) (message->content.__field)\n";
+-	out << "#endif /* KERNEL */\n\n";
++	if (kernel_content) {
++		out << "#ifdef KERNEL\n";
++		out << "#define MESSAGE_CONTENT(__field) (messageContent->__field)\n";
++		out << "#else /* KERNEL */\n";
++		out << "#define MESSAGE_CONTENT(__field) (message->content.__field)\n";
++		out << "#endif /* KERNEL */\n\n";
++	} else {
++		out << "#define MESSAGE_CONTENT(__field) (message->content.__field)\n\n";
++	}
+ 	out << "kern_return_t\n";
+ 	out << klass.name << "::Dispatch(const IORPC rpc)\n";
+ 	out << "{\n";
+@@ -3540,11 +3636,15 @@
+ 	out << klass.name << "::_Dispatch(" << klass.name << " * self, const IORPC rpc)\n";
+ 	out << "{\n";
+ 	out << "    kern_return_t ret = kIOReturnUnsupported;\n";
+-	out << "#ifdef KERNEL\n";
+-	out << "    IORPCMessage * msg = rpc.kernelContent;\n";
+-	out << "#else /* KERNEL */\n";
+-	out << "    IORPCMessage * msg = IORPCMessageFromMach(rpc.message, false);\n";
+-	out << "#endif /* KERNEL */\n\n";
++	if (kernel_content) {
++		out << "#ifdef KERNEL\n";
++		out << "    IORPCMessage * msg = rpc.kernelContent;\n";
++		out << "#else /* KERNEL */\n";
++		out << "    IORPCMessage * msg = IORPCMessageFromMach(rpc.message, false);\n";
++		out << "#endif /* KERNEL */\n\n";
++	} else {
++		out << "    IORPCMessage * msg = IORPCMessageFromMach(rpc.message, false);\n\n";
++	}
+ 	out << "    switch (msg->msgid)\n";
+ 	out << "    {\n";
+ 	for (const MethodInfo *method : rpc_methods) {
+@@ -3583,11 +3683,15 @@
+ 	out << "{\n";
+ 	out << "#endif /* !KERNEL */\n\n";
+ 	out << "    kern_return_t ret = kIOReturnUnsupported;\n";
+-	out << "#ifdef KERNEL\n";
+-	out << "    IORPCMessage * msg = rpc.kernelContent;\n";
+-	out << "#else /* KERNEL */\n";
+-	out << "    IORPCMessage * msg = IORPCMessageFromMach(rpc.message, false);\n";
+-	out << "#endif /* KERNEL */\n\n";
++	if (kernel_content) {
++		out << "#ifdef KERNEL\n";
++		out << "    IORPCMessage * msg = rpc.kernelContent;\n";
++		out << "#else /* KERNEL */\n";
++		out << "    IORPCMessage * msg = IORPCMessageFromMach(rpc.message, false);\n";
++		out << "#endif /* KERNEL */\n\n";
++	} else {
++		out << "    IORPCMessage * msg = IORPCMessageFromMach(rpc.message, false);\n\n";
++	}
+ 	out << "    switch (msg->msgid)\n";
+ 	out << "    {\n";
+ 	for (const MethodInfo *method : rpc_methods) {
+@@ -3904,7 +4008,7 @@
+ 
+ void write_impl_wrapper_body(std::ostringstream &out,
+     const std::map<std::string, const ClassInfo *> &classes,
+-    const ClassInfo &klass, const MethodInfo &method)
++    const ClassInfo &klass, const MethodInfo &method, bool kernel_content)
+ {
+ 	std::string prefix = rpc_prefix_for_method(klass, method);
+ 	bool oneway = method_is_oneway(method);
+@@ -3914,9 +4018,13 @@
+ 	out << "    kern_return_t ret;\n";
+ 	if (has_annotation(method.annotations, "reply")) {
+ 		out << "    struct " << prefix << "_Msg_With_Content * msg = (typeof(msg)) rpc.reply;\n";
+-		out << "#ifdef KERNEL\n";
+-		out << "    rpc.kernelContent = &msg->content.__hdr;\n";
+-		out << "#endif /* KERNEL */\n\n";
++		if (kernel_content) {
++			out << "#ifdef KERNEL\n";
++			out << "    rpc.kernelContent = &msg->content.__hdr;\n";
++			out << "#endif /* KERNEL */\n\n";
++		} else {
++			out << "\n";
++		}
+ 	} else {
+ 		out << "    union\n";
+ 		out << "    {\n";
+@@ -3962,19 +4070,27 @@
+ 		write_impl_wrapper_input_assignment(out, classes, method, prefix, param);
+ 	}
+ 	if (!has_annotation(method.annotations, "reply")) {
+-		out << "#ifdef KERNEL\n";
+-		if (include_reply) {
+-			out << "    IORPC rpc = { .message = &buf.msg.mach, .reply = &buf.rpl.rpl.mach, .sendSize = sizeof(buf.msg), .replySize = sizeof(buf.rpl), .kernelContent = &buf.msg.content.__hdr };\n";
+-		} else {
+-			out << "    IORPC rpc = { .message = &buf.msg.mach, .reply = NULL, .sendSize = sizeof(*msg), .replySize = 0, .kernelContent = &buf.msg.content.__hdr };\n";
+-		}
+-		out << "#else /* KERNEL */\n";
+-		if (include_reply) {
+-			out << "    IORPC rpc = { .message = &buf.msg.mach, .reply = &buf.rpl.rpl.mach, .sendSize = sizeof(buf.msg), .replySize = sizeof(buf.rpl) };\n";
++		if (kernel_content) {
++			out << "#ifdef KERNEL\n";
++			if (include_reply) {
++				out << "    IORPC rpc = { .message = &buf.msg.mach, .reply = &buf.rpl.rpl.mach, .sendSize = sizeof(buf.msg), .replySize = sizeof(buf.rpl), .kernelContent = &buf.msg.content.__hdr };\n";
++			} else {
++				out << "    IORPC rpc = { .message = &buf.msg.mach, .reply = NULL, .sendSize = sizeof(*msg), .replySize = 0, .kernelContent = &buf.msg.content.__hdr };\n";
++			}
++			out << "#else /* KERNEL */\n";
++			if (include_reply) {
++				out << "    IORPC rpc = { .message = &buf.msg.mach, .reply = &buf.rpl.rpl.mach, .sendSize = sizeof(buf.msg), .replySize = sizeof(buf.rpl) };\n";
++			} else {
++				out << "    IORPC rpc = { .message = &buf.msg.mach, .reply = NULL, .sendSize = sizeof(*msg), .replySize = 0 };\n";
++			}
++			out << "#endif /* KERNEL */\n";
+ 		} else {
+-			out << "    IORPC rpc = { .message = &buf.msg.mach, .reply = NULL, .sendSize = sizeof(*msg), .replySize = 0 };\n";
++			if (include_reply) {
++				out << "    IORPC rpc = { .message = &buf.msg.mach, .reply = &buf.rpl.rpl.mach, .sendSize = sizeof(buf.msg), .replySize = sizeof(buf.rpl) };\n";
++			} else {
++				out << "    IORPC rpc = { .message = &buf.msg.mach, .reply = NULL, .sendSize = sizeof(*msg), .replySize = 0 };\n";
++			}
+ 		}
+-		out << "#endif /* KERNEL */\n";
+ 	}
+ 	if (has_annotation(method.annotations, "reply")) {
+ 		out << "\n";
+@@ -4027,11 +4143,15 @@
+ 			out << "        if (ret == kIOReturnSuccess) {\n";
+ 			out << "            IORPCMessage * message;\n";
+ 			out << "            OSObject     * object;\n\n";
+-			out << "#ifdef KERNEL\n";
+-			out << "            message = rpc.kernelContent;\n";
+-			out << "#else /* KERNEL */\n";
+-			out << "            message = IORPCMessageFromMach(rpc.reply, false);\n";
+-			out << "#endif /* KERNEL */\n";
++			if (kernel_content) {
++				out << "#ifdef KERNEL\n";
++				out << "            message = rpc.kernelContent;\n";
++				out << "#else /* KERNEL */\n";
++				out << "            message = IORPCMessageFromMach(rpc.reply, false);\n";
++				out << "#endif /* KERNEL */\n";
++			} else {
++				out << "            message = IORPCMessageFromMach(rpc.reply, false);\n";
++			}
+ 			out << "            if ((rpc.reply->msgh_body.msgh_descriptor_count < 1) || !(kIORPCMessageOneway & message->flags)) {\n";
+ 			out << "               ret = kIOReturnIPCError;\n";
+ 			out << "            } else {\n";
+@@ -4153,7 +4273,7 @@
+ void write_impl_invoke_body(std::ostringstream &out,
+     const std::map<std::string, const ClassInfo *> &classes,
+     const ClassInfo &klass, const MethodInfo &method,
+-    bool include_target_action_class)
++    bool include_target_action_class, bool kernel_content)
+ {
+ 	std::string prefix = rpc_prefix_for_method(klass, method);
+ 	out << "kern_return_t\n";
+@@ -4170,12 +4290,16 @@
+ 	out << "{\n";
+ 	out << "    " << prefix << "_Invocation rpc = { _rpc };\n";
+ 	out << "    " << prefix << "_Rpl_With_Content * reply = rpc.reply;\n";
+-	out << "#ifdef KERNEL\n";
+-	out << "    const " << prefix << "_Msg *         message = rpc.message;\n";
+-	out << "    const " << prefix << "_Msg_Content * messageContent = rpc.kernelContent;\n";
+-	out << "#else /* KERNEL */\n";
+-	out << "    const " << prefix << "_Msg_With_Content * message = rpc.message;\n";
+-	out << "#endif /* KERNEL */\n";
++	if (kernel_content) {
++		out << "#ifdef KERNEL\n";
++		out << "    const " << prefix << "_Msg *         message = rpc.message;\n";
++		out << "    const " << prefix << "_Msg_Content * messageContent = rpc.kernelContent;\n";
++		out << "#else /* KERNEL */\n";
++		out << "    const " << prefix << "_Msg_With_Content * message = rpc.message;\n";
++		out << "#endif /* KERNEL */\n";
++	} else {
++		out << "    const " << prefix << "_Msg_With_Content * message = rpc.message;\n";
++	}
+ 	if (!method_is_oneway(method)) {
+ 		out << "#if __has_builtin(__builtin_assume)\n";
+ 		out << "    __builtin_assume(reply != NULL);\n";
+@@ -4362,11 +4486,15 @@
+ 	out << "    if (kIOReturnSuccess != ret) return (ret);\n\n";
+ 	if (method_is_invoke_reply(method)) {
+ 		out << "    IORPCMessage * replyMessage;\n\n";
+-		out << "#ifdef KERNEL\n";
+-		out << "    replyMessage = rpc.rpc.kernelContent;\n";
+-		out << "#else /* KERNEL */\n";
+-		out << "    replyMessage = IORPCMessageFromMach(rpc.rpc.reply, false);\n";
+-		out << "#endif /* KERNEL */\n";
++		if (kernel_content) {
++			out << "#ifdef KERNEL\n";
++			out << "    replyMessage = rpc.rpc.kernelContent;\n";
++			out << "#else /* KERNEL */\n";
++			out << "    replyMessage = IORPCMessageFromMach(rpc.rpc.reply, false);\n";
++			out << "#endif /* KERNEL */\n";
++		} else {
++			out << "    replyMessage = IORPCMessageFromMach(rpc.rpc.reply, false);\n";
++		}
+ 		out << "    if ((rpc.rpc.reply->msgh_body.msgh_descriptor_count < 1)  || !(kIORPCMessageOneway & replyMessage->flags)) ret = kIOReturnIPCError;\n\n";
+ 		out << "    return (ret);\n";
+ 		out << "}\n\n";
+@@ -4442,10 +4570,11 @@
+ 		}
+ 		methods.push_back(method);
+ 	}
++	bool kernel_content = use_kernel_content(state);
+ 	for (const MethodInfo *method : methods) {
+ 		if (method_needs_impl_wrapper(klass, *method)) {
+ 			write_impl_wrapper_signature(out, classes, klass, *method);
+-			write_impl_wrapper_body(out, classes, klass, *method);
++			write_impl_wrapper_body(out, classes, klass, *method, kernel_content);
+ 		}
+ 	}
+ 	for (const MethodInfo *method : rpc_methods_for_class(state, klass)) {
+@@ -4468,7 +4597,8 @@
+ 			    << "_Invoke(_rpc, target, func, NULL);\n";
+ 			out << "}\n\n";
+ 		}
+-		write_impl_invoke_body(out, classes, klass, *method, action_target);
++		write_impl_invoke_body(out, classes, klass, *method, action_target,
++		    kernel_content);
+ 	}
+ }
+ 
+@@ -4506,13 +4636,17 @@
+ }
+ 
+ void write_impl_action_dispatch(std::ostringstream &out,
+-    const std::string &action_class)
++    const std::string &action_class, bool kernel_content)
+ {
+-	out << "#ifdef KERNEL\n";
+-	out << "#define MESSAGE_CONTENT(__field) (messageContent->__field)\n";
+-	out << "#else /* KERNEL */\n";
+-	out << "#define MESSAGE_CONTENT(__field) (message->content.__field)\n";
+-	out << "#endif /* KERNEL */\n\n";
++	if (kernel_content) {
++		out << "#ifdef KERNEL\n";
++		out << "#define MESSAGE_CONTENT(__field) (messageContent->__field)\n";
++		out << "#else /* KERNEL */\n";
++		out << "#define MESSAGE_CONTENT(__field) (message->content.__field)\n";
++		out << "#endif /* KERNEL */\n\n";
++	} else {
++		out << "#define MESSAGE_CONTENT(__field) (message->content.__field)\n\n";
++	}
+ 	out << "kern_return_t\n";
+ 	out << action_class << "::Dispatch(const IORPC rpc)\n";
+ 	out << "{\n";
+@@ -4522,11 +4656,15 @@
+ 	out << action_class << "::_Dispatch(" << action_class << " * self, const IORPC rpc)\n";
+ 	out << "{\n";
+ 	out << "    kern_return_t ret = kIOReturnUnsupported;\n";
+-	out << "#ifdef KERNEL\n";
+-	out << "    IORPCMessage * msg = rpc.kernelContent;\n";
+-	out << "#else /* KERNEL */\n";
+-	out << "    IORPCMessage * msg = IORPCMessageFromMach(rpc.message, false);\n";
+-	out << "#endif /* KERNEL */\n\n";
++	if (kernel_content) {
++		out << "#ifdef KERNEL\n";
++		out << "    IORPCMessage * msg = rpc.kernelContent;\n";
++		out << "#else /* KERNEL */\n";
++		out << "    IORPCMessage * msg = IORPCMessageFromMach(rpc.message, false);\n";
++		out << "#endif /* KERNEL */\n\n";
++	} else {
++		out << "    IORPCMessage * msg = IORPCMessageFromMach(rpc.message, false);\n\n";
++	}
+ 	out << "    switch (msg->msgid)\n";
+ 	out << "    {\n\n";
+ 	out << "        default:\n";
+@@ -4545,11 +4683,15 @@
+ 	out << "{\n";
+ 	out << "#endif /* !KERNEL */\n\n";
+ 	out << "    kern_return_t ret = kIOReturnUnsupported;\n";
+-	out << "#ifdef KERNEL\n";
+-	out << "    IORPCMessage * msg = rpc.kernelContent;\n";
+-	out << "#else /* KERNEL */\n";
+-	out << "    IORPCMessage * msg = IORPCMessageFromMach(rpc.message, false);\n";
+-	out << "#endif /* KERNEL */\n\n";
++	if (kernel_content) {
++		out << "#ifdef KERNEL\n";
++		out << "    IORPCMessage * msg = rpc.kernelContent;\n";
++		out << "#else /* KERNEL */\n";
++		out << "    IORPCMessage * msg = IORPCMessageFromMach(rpc.message, false);\n";
++		out << "#endif /* KERNEL */\n\n";
++	} else {
++		out << "    IORPCMessage * msg = IORPCMessageFromMach(rpc.message, false);\n\n";
++	}
+ 	out << "    switch (msg->msgid)\n";
+ 	out << "    {\n\n";
+ 	out << "        default:\n";
+@@ -4562,10 +4704,11 @@
+ 
+ void write_impl_action_class_blocks(std::ostringstream &out, const ParseState &state)
+ {
++	bool kernel_content = use_kernel_content(state);
+ 	for (const ClassInfo *klass : generated_main_classes(state)) {
+ 		for (const std::string &action_class : action_class_names_for_type_methods(*klass)) {
+ 			write_impl_action_class_description(out, action_class);
+-			write_impl_action_dispatch(out, action_class);
++			write_impl_action_dispatch(out, action_class, kernel_content);
+ 		}
+ 	}
+ }
