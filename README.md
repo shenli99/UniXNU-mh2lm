@@ -45,6 +45,14 @@ python3 scripts/stage-oss-sources.py --output /tmp/mh2lm-xnu --apply
 
 Add `--target-conditionals /path/to/macos-sdk/usr/include/TargetConditionals.h` when compiling with `-nostdinc`, or use `--local-xnu` / `--local-bearssl` for offline checkouts (see `local.toml.example`). See [`patches/xnu/README.md`](patches/xnu/README.md) for the full Layer 0–7 index.
 
+### 1b. Build the 16 KiB MH2LM kernel natively on Linux (local or GitHub Actions)
+
+`scripts/build-linux-kernel.py` (wrapped by `scripts/build-local-linux.sh` and automated in [`.github/workflows/build-linux.yml`](.github/workflows/build-linux.yml)) builds `DEVELOPMENT ARM64 MH2LM` on Linux using UniXNU's open-source Mach-O toolchain and a **100% open-source fakeroot** (no macOS SDK required), and verifies `NO_KEXTD=1` plus zero illegal ARMv8.3+/8.4+ (`PAUTH`/`RCPC`/`RCPC2`) instructions in `__TEXT_EXEC`:
+
+```sh
+bash scripts/build-local-linux.sh --clean -j"$(nproc)"
+```
+
 ### 2. Generate ADT (requires user-supplied IPSW)
 
 Apple's `DeviceTree.d22ap.im4p` is never committed. Unwrap it locally from your own iOS 16.7.16 IPSW:

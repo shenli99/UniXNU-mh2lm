@@ -1,9 +1,9 @@
 # Pinned external open-source feeds for LG G8X ThinQ (mh2lm, Qualcomm SM8150).
 #
 # Per UniXNU policy, upstream Apple Open Source trees, BearSSL, and hakios-metal
-# are NOT copied into this repository. scripts/stage-oss-sources.py fetches (or
-# uses local overrides for) these exact immutable commits and replays
-# patches/xnu/series and patches/hakios-metal/ cleanly on top.
+# are NOT copied into this repository. scripts/stage-oss-sources.py and
+# scripts/build-linux-kernel.py fetch (or use local overrides for) these exact
+# immutable commits and replay patches/xnu/series and patches/hakios-metal/ on top.
 
 [[source]]
 name = "xnu"
@@ -59,3 +59,32 @@ kind = "refer"
 git = "https://github.com/blacktop/darwin-xnu-build.git"
 ref = "main"
 commit = "663906528d1cd5ea8fde7de6f16de73db9511549"
+
+# Open-source Linux fakeroot feeds (used by scripts/build-linux-kernel.py & Linux CI).
+[[source]]
+name = "AvailabilityVersions"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/AvailabilityVersions.git"
+ref = "AvailabilityVersions-141.1"
+commit = "933f9360f1b70dfbda5548386a3d65e0358b4f7d"
+
+[[source]]
+name = "libplatform"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/libplatform.git"
+ref = "libplatform-316.100.10"
+commit = "a00a4cc36da2110578bcf3b8eeeeb93dcc7f4e11"
+
+[[source]]
+name = "libdispatch"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/libdispatch.git"
+ref = "libdispatch-1477.100.9"
+commit = "30fe6a7d945340ce69cef121132f049e810089a5"
+
+[[source]]
+name = "Libc"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/Libc.git"
+ref = "Libc-1592.100.35"
+commit = "899a3b2d52d95d75e05fb286a5e64975ec3de757"

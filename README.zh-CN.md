@@ -45,6 +45,14 @@ python3 scripts/stage-oss-sources.py --output /tmp/mh2lm-xnu --apply
 
 离线构建可传 `--local-xnu` / `--local-bearssl`（参考 `local.toml.example`），`-nostdinc` 编译可加 `--target-conditionals /path/to/macos-sdk/usr/include/TargetConditionals.h`。全部 27 个补丁的分层说明见 [`patches/xnu/README.md`](patches/xnu/README.md)。
 
+### 1b. Linux 本地或 GitHub Actions 全开源编译内核
+
+[`scripts/build-linux-kernel.py`](scripts/build-linux-kernel.py)（本地封装见 `scripts/build-local-linux.sh`，云端 CI 见 [`.github/workflows/build-linux.yml`](.github/workflows/build-linux.yml)）使用 UniXNU 开源 Linux Mach-O 工具链 + **100% 开源 fakeroot**（无需 macOS SDK），直接从零编译 `DEVELOPMENT ARM64 MH2LM` 16 KiB 内核，并自动检查 `NO_KEXTD=1` 以及 `__TEXT_EXEC` 中 `PAUTH`/`RCPC`/`RCPC2` 非法指令数为 `0`：
+
+```sh
+bash scripts/build-local-linux.sh --clean -j"$(nproc)"
+```
+
 ### 2. 生成设备树 ADT（需用户自备 iOS 16.7.16 IPSW）
 
 Apple 的 `DeviceTree.d22ap.im4p` 不入库，请在本地自行解封：

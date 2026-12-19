@@ -1,0 +1,235 @@
+name: Build Linux kernel (MH2LM)
+
+# End-to-end Linux verification for UniXNU-mh2lm (LG G8X ThinQ, SM8150):
+#
+#   patch-and-dts  Verifies dts/mh2lm.dts with dtc, fetches pinned external OSS feeds
+#                  from feeds.toml, replays all 27 layered patches in patches/xnu/series,
+#                  and verifies patches/hakios-metal/ applies cleanly.
+#   kernel-linux   Builds the full 16 KiB monolithic DEVELOPMENT ARM64 MH2LM kernel
+#                  (xnu-8796.141.3) on ubuntu-latest using UniXNU's open-source Mach-O
+#                  toolchain and a 100% open-source Linux fakeroot (no macOS SDK needed),
+#                  then audits NO_KEXTD=1 and zero ARMv8.3+/8.4+ instructions in __TEXT_EXEC.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      unixnu_ref:
+        description: "UniXNU git ref providing scripts/linux/setup-toolchain.py"
+        required: false
+        default: "main"
+      upload_kernel:
+        description: "Upload compiled kernel.development.mh2lm artifact (manual runs only)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UNIXNU_REF: ${{ inputs.unixnu_ref || 'main' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  patch-and-dts:
+    name: Verify DTS & layered patch replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out UniXNU-mh2lm
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install device-tree-compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends device-tree-compiler
+
+      - name: Compile and inspect dts/mh2lm.dts
+        run: |
+          dtc -I dts -O dtb -o mh2lm.dtb device/dts/mh2lm.dts
+          dtc -I dtb -O dts mh2lm.dtb > mh2lm.roundtrip.dts
+          test "$(grep -c 'compatible = "qcom,kryo485"' mh2lm.roundtrip.dts)" = "8"
+          test "$(grep -c 'unixnu,cluster-type = "E"' mh2lm.roundtrip.dts)" = "4"
+          test "$(grep -c 'unixnu,cluster-type = "P"' mh2lm.roundtrip.dts)" = "4"
+          echo "dts/mh2lm.dts compiled cleanly ($(wc -c < mh2lm.dtb) bytes, 4E+4P Kryo 485 verified)"
+
+      - name: Restore OSS feed cache
+        uses: actions/cache@v4
+        with:
+          path: device/.cache/feeds
+          key: mh2lm-feeds-${{ hashFiles('device/feeds.toml', 'device/unixnu.lock') }}
+          restore-keys: |
+            mh2lm-feeds-
+
+      - name: Stage pinned OSS feeds and replay all 27 XNU patches
+        run: |
+          python3 device/scripts/stage-oss-sources.py \
+            --output "$RUNNER_TEMP/xnu-replay" \
+            --cache-dir device/.cache/feeds \
+            --apply --force
+          rm -rf "$RUNNER_TEMP/xnu-replay"
+
+      - name: Verify hakios-metal patch applies cleanly
+        run: |
+          python3 - <<'PY'
+          import shutil, subprocess, tempfile, tomllib
+          from pathlib import Path
+
+          feeds = {s['name']: s for s in tomllib.loads(Path('device/feeds.toml').read_text())['source']}
+          hm = feeds['hakios-metal']
+          with tempfile.TemporaryDirectory() as td:
+              work = Path(td) / 'hakios-metal'
+              subprocess.check_call(['git', 'init', '-q', str(work)])
+              subprocess.check_call(['git', '-C', str(work), 'fetch', '-q', '--depth', '1', hm['git'], hm['commit']])
+              subprocess.check_call(['git', '-C', str(work), 'checkout', '-q', 'FETCH_HEAD'])
+              patch = Path('device/patches/hakios-metal/0001-mh2lm-adreno640-and-ios16-bundle.patch').resolve()
+              subprocess.check_call(['git', '-C', str(work), 'apply', '--whitespace=nowarn', str(patch)])
+              print('hakios-metal patch applied cleanly onto', hm['commit'][:12])
+          PY
+
+  kernel-linux:
+    name: Build DEVELOPMENT ARM64 MH2LM kernel (Linux)
+    needs: patch-and-dts
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/lib/android \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/.ghcup
+          df -h / "$RUNNER_TEMP"
+
+      - name: Check out UniXNU-mh2lm
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: Check out UniXNU (Linux toolchain installer & TargetConditionals.h)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ env.UNIXNU_REF }}
+          path: UniXNU
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux host build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config ninja-build cmake flex bison \
+            python3 python3-dev xz-utils bzip2 cpio rsync curl wget \
+            libssl-dev zlib1g-dev libbsd-dev uuid-dev llvm-dev libclang-dev \
+            tcsh unifdef mtools device-tree-compiler
+
+      - name: Restore UniXNU Linux toolchain cache
+        id: toolchain
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/unixnu-linux
+          key: unixnu-linux-toolchain-${{ hashFiles('UniXNU/scripts/linux/**') }}
+
+      - name: Install or refresh UniXNU Linux toolchain & shims
+        working-directory: UniXNU
+        run: |
+          TOOLCHAIN="$HOME/unixnu-linux"
+          sudo env UNIXNU_TOOLCHAIN="$TOOLCHAIN" python3 scripts/linux/setup-toolchain.py "$TOOLCHAIN" -j "$(nproc)"
+          sudo chown -R "$(id -u):$(id -g)" "$TOOLCHAIN"
+
+      - name: Save UniXNU Linux toolchain cache
+        if: always() && steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/unixnu-linux
+          key: unixnu-linux-toolchain-${{ hashFiles('UniXNU/scripts/linux/**') }}
+
+      - name: Verify Linux toolchain
+        working-directory: UniXNU
+        run: |
+          UNIXNU_TOOLCHAIN="$HOME/unixnu-linux" \
+            python3 scripts/linux/setup-toolchain.py --check --llvm-config /usr/bin/llvm-config
+
+      - name: Restore OSS feed cache
+        uses: actions/cache@v4
+        with:
+          path: device/.cache/feeds
+          key: mh2lm-feeds-full-${{ hashFiles('device/feeds.toml', 'device/unixnu.lock') }}
+          restore-keys: |
+            mh2lm-feeds-full-
+            mh2lm-feeds-
+
+      - name: Build and audit DEVELOPMENT ARM64 MH2LM kernel
+        run: |
+          set -euo pipefail
+          python3 device/scripts/build-linux-kernel.py \
+            --toolchain "$HOME/unixnu-linux" \
+            --build-root "$RUNNER_TEMP/mh2lm-build" \
+            --cache-dir device/.cache/feeds \
+            --target-conditionals UniXNU/scripts/linux/TargetConditionals.h \
+            -j "$(nproc)"
+
+      - name: Write build summary & failure diagnostics
+        if: always()
+        run: |
+          LOG="$RUNNER_TEMP/mh2lm-build/build.log"
+          KERNEL="$RUNNER_TEMP/mh2lm-build/xnu.obj/DEVELOPMENT_ARM64_MH2LM/kernel.development.mh2lm"
+          mkdir -p "$RUNNER_TEMP/collect"
+          if [ -f "$LOG" ]; then
+            cp -p "$LOG" "$RUNNER_TEMP/collect/build.log"
+          fi
+          if [ -f "$KERNEL" ]; then
+            {
+              echo "### MH2LM Linux Kernel Build Passed"
+              echo ""
+              echo "- Target: \`DEVELOPMENT ARM64 MH2LM\` (\`xnu-8796.141.3\`, 16 KiB pages, ARMv8.2-A)"
+              echo "- Size: \`$(wc -c < "$KERNEL")\` bytes"
+              echo "- SHA-256: \`$(sha256sum "$KERNEL" | awk '{print $1}')\`"
+              echo "- Audits: \`NO_KEXTD=1\`, \`__TEXT_EXEC\` PAUTH/RCPC/RCPC2 = 0"
+            } | tee "$RUNNER_TEMP/collect/SUMMARY.md" >> "$GITHUB_STEP_SUMMARY"
+            sha256sum "$KERNEL" > "$RUNNER_TEMP/collect/SHA256SUMS"
+          elif [ -f "$LOG" ]; then
+            echo "=== First 30 compile/link errors ==="
+            grep -nE " error: |undefined symbol|Undefined symbols|No rule to make target|Error [12]$" "$LOG" | head -30 || true
+            echo "=== Tail of build.log ==="
+            tail -60 "$LOG"
+          fi
+
+      - name: Upload build logs and audit summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mh2lm-linux-build-logs
+          path: ${{ runner.temp }}/collect/
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload kernel artifact (opt-in workflow_dispatch only)
+        if: success() && inputs.upload_kernel == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: mh2lm-kernel-development
+          path: ${{ runner.temp }}/mh2lm-build/xnu.obj/DEVELOPMENT_ARM64_MH2LM/kernel.development.mh2lm
+          retention-days: 7
