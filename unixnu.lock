@@ -1,25 +1,23 @@
-# Resolved git sources, written by "unixnu fetch". Local sources are never recorded.
+# Resolved git sources for UniXNU-mh2lm (xnu-8796.141.3 monolithic line).
+# Local overrides are kept in git-ignored local.toml and are never recorded here.
 
-[source."AvailabilityVersions"]
-commit = "933f9360f1b70dfbda5548386a3d65e0358b4f7d"
+[source."IOHIDFamily"]
+commit = "2365347f5147a1e2a46de21acd08d27fe0906e85"
 
-[source."IOStorageFamily"]
-commit = "e45fbe30a7879e0b16e26dddb78538f1b00e0bff"
+[source."bearssl-mirror"]
+commit = "48f9ebc5de5299ead582b69c34dc18a817ea1c69"
 
-[source."corecrypto-2023"]
-commit = "11fba65b12d8830630e248dfa8344caf8b065f26"
+[source."darwin-xnu-build"]
+commit = "663906528d1cd5ea8fde7de6f16de73db9511549"
 
-[source."edk2"]
-commit = "cfb93724a06ff86ff5ba971413368a7809ee42a5"
+[source."hakios-metal"]
+commit = "9d52b5142542a253b7263a0d7889ad278e5c7693"
 
-[source."libdispatch"]
-commit = "30fe6a7d945340ce69cef121132f049e810089a5"
-
-[source."libplatform"]
-commit = "a00a4cc36da2110578bcf3b8eeeeb93dcc7f4e11"
+[source."hfs"]
+commit = "31d5ec238dfab485e78a9a30b8b92d13e8914f03"
 
 [source."libpthread"]
-commit = "c0e60fb5ecfc54cf379c261d3f9572cc22ded891"
+commit = "a6c70ca0e544347a0377babf748f831577ec24f9"
 
 [source."xnu"]
 commit = "1b191cb58250d0705d8a51287127505aa4bc0789"

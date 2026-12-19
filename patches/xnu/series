@@ -1,0 +1,33 @@
+# Layered XNU patch series for LG G8X ThinQ (mh2lm, Qualcomm SM8150)
+# Base: apple-oss-distributions/xnu @ xnu-8796.141.3 (1b191cb58250d0705d8a51287127505aa4bc0789)
+# Prerequisite: run scripts/stage-oss-sources.py to stage libpthread-514.100.2,
+#               hfs-627.100.6, IOHIDFamily-1915.140.3, and bearssl-mh2lm-mirror.
+# Aligned with: shenli99/ios-mh2lm (full-source @ 47a6e6b1)
+
+0001-build-toolchain-and-dxb-fixes.patch
+0002-config-mh2lm-machine-configs.patch
+0101-osfmk-arm64-boot-pmap-cpu-sleh.patch
+0102-osfmk-kern-console-debug-prng.patch
+0103-iokit-core-runtime-hooks.patch
+0104-bsd-core-vfs-net-skywalk-compat.patch
+0105-security-amfi-trustcache-keystore.patch
+0201-glue-libpthread-514.100.2.patch
+0202-glue-bearssl-and-corecrypto.patch
+0203-glue-hfs-627.100.6.patch
+0204-glue-iohidfamily-1915.140.3.patch
+0301-platform-cpu-osm-and-interrupts.patch
+0302-clocks-rpmh-rsc-subsystem.patch
+0303-iommu-smmu500.patch
+0304-pmic-spmi-adc5-rtc-battery.patch
+0401-storage-ufs-and-ext4.patch
+0402-usb-dwc3-gadget.patch
+0403-qupv3-geni-i2c-touch-hid.patch
+0404-display-mdss-framebuffer-surface.patch
+0501-ipc-scm-tcsr-smem-apcs-qmp.patch
+0502-ipc-smp2p-glink-qrtr-qmi.patch
+0503-pil-and-modem-services.patch
+0601-gpu-adreno640-gmu-userclient.patch
+0602-wifi-icnss-wcn3990-io80211.patch
+0603-baseband-ipa-gsi-volte-pdp.patch
+0604-haptics-dw7800-pcm-fifo.patch
+0701-wiring-bsd-and-iokit-tables.patch

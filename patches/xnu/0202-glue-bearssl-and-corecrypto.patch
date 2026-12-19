@@ -1,0 +1,683 @@
+Subject: [PATCH] L2: Corecrypto glue for BearSSL constant-time AES/hash and read_random fallback
+
+Layer: 2 (External OSS Glue — BearSSL / Corecrypto)
+Depends on: scripts/stage-oss-sources.py (bearssl-mh2lm-mirror @ 48f9ebc5)
+License: APSL-2.0 / MIT
+
+Wires staged BearSSL (from bearssl-mh2lm-mirror, MIT) into XNU libkern
+corecrypto (AES-CT, MD5, SHA-1, SHA-256/384/512) and adds the SWEET
+read_random() fallback in corecrypto_rand.c (required for 3GPP IPsec-AKA
+VoLTE SPI/IV generation). BearSSL sources themselves live in the mirror
+repo referenced by feeds.toml.
+
+Files (21):
+ libkern/conf/files                   |  15 +++++
+ libkern/crypto/corecrypto_aes.c      |  19 ++++--
+ libkern/crypto/corecrypto_md5.c      |  58 ++++++++++++++++++
+ libkern/crypto/corecrypto_rand.c     |  23 ++++++++
+ libkern/crypto/corecrypto_sha1.c     |  58 ++++++++++++++++++
+ libkern/crypto/corecrypto_sha2.c     |  75 +++++++++++++++++++++--
+ libkern/crypto/sweet_aes.c           | 111 +++++++++++++++++++++++++++++++++++
+ libkern/crypto/sweet_aes_ct.c        |   4 ++
+ libkern/crypto/sweet_aes_ct_cbcdec.c |   4 ++
+ libkern/crypto/sweet_aes_ct_cbcenc.c |   4 ++
+ libkern/crypto/sweet_aes_ct_dec.c    |   4 ++
+ libkern/crypto/sweet_aes_ct_enc.c    |   4 ++
+ libkern/crypto/sweet_dec32be.c       |   4 ++
+ libkern/crypto/sweet_dec32le.c       |   4 ++
+ libkern/crypto/sweet_dec64be.c       |   4 ++
+ libkern/crypto/sweet_enc32be.c       |   4 ++
+ libkern/crypto/sweet_enc32le.c       |   4 ++
+ libkern/crypto/sweet_enc64be.c       |   4 ++
+ libkern/crypto/sweet_md5.c           |   4 ++
+ libkern/crypto/sweet_sha1.c          |   4 ++
+ libkern/crypto/sweet_sha2big.c       |   4 ++
+ 21 files changed, 406 insertions(+), 9 deletions(-)
+---
+diff --git a/libkern/conf/files b/libkern/conf/files
+index ece14c7..b9d424f 100644
+--- a/libkern/conf/files
++++ b/libkern/conf/files
+@@ -97,6 +97,21 @@ libkern/crypto/corecrypto_sha1.c		optional crypto
+ libkern/crypto/corecrypto_md5.c			optional crypto
+ libkern/crypto/corecrypto_des.c			optional crypto
+ libkern/crypto/corecrypto_aes.c			optional crypto
++libkern/crypto/sweet_aes.c	optional crypto
++libkern/crypto/sweet_aes_ct.c	optional crypto
++libkern/crypto/sweet_aes_ct_enc.c	optional crypto
++libkern/crypto/sweet_aes_ct_dec.c	optional crypto
++libkern/crypto/sweet_aes_ct_cbcenc.c	optional crypto
++libkern/crypto/sweet_aes_ct_cbcdec.c	optional crypto
++libkern/crypto/sweet_md5.c	optional crypto
++libkern/crypto/sweet_dec32le.c	optional crypto
++libkern/crypto/sweet_enc32le.c	optional crypto
++libkern/crypto/sweet_sha1.c	optional crypto
++libkern/crypto/sweet_dec32be.c	optional crypto
++libkern/crypto/sweet_enc32be.c	optional crypto
++libkern/crypto/sweet_sha2big.c	optional crypto
++libkern/crypto/sweet_dec64be.c	optional crypto
++libkern/crypto/sweet_enc64be.c	optional crypto
+ libkern/crypto/corecrypto_aesxts.c		optional crypto
+ libkern/crypto/corecrypto_rand.c		optional crypto
+ libkern/crypto/corecrypto_rsa.c		    optional crypto
+diff --git a/libkern/crypto/corecrypto_aes.c b/libkern/crypto/corecrypto_aes.c
+index 20ff4f1..384abb6 100644
+--- a/libkern/crypto/corecrypto_aes.c
++++ b/libkern/crypto/corecrypto_aes.c
+@@ -32,10 +32,21 @@
+ #include <corecrypto/ccaes.h>
+ #include <kern/debug.h>
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/* SWEET has a built-in portable AES provider for the legacy CBC/ECB API. */
++extern const struct ccmode_cbc sweet_aes_cbc_encrypt;
++extern const struct ccmode_cbc sweet_aes_cbc_decrypt;
++#define AES_CBC_ENCRYPT_MODE (&sweet_aes_cbc_encrypt)
++#define AES_CBC_DECRYPT_MODE (&sweet_aes_cbc_decrypt)
++#else
++#define AES_CBC_ENCRYPT_MODE (g_crypto_funcs->ccaes_cbc_encrypt)
++#define AES_CBC_DECRYPT_MODE (g_crypto_funcs->ccaes_cbc_decrypt)
++#endif
++
+ aes_rval
+ aes_encrypt_key(const unsigned char *key, int key_len, aes_encrypt_ctx cx[1])
+ {
+-	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_encrypt;
++	const struct ccmode_cbc *cbc = AES_CBC_ENCRYPT_MODE;
+ 
+ 	/* Make sure the context size for the mode fits in the one we have */
+ 	if (cbc->size > sizeof(aes_encrypt_ctx)) {
+@@ -49,7 +60,7 @@ aes_rval
+ aes_encrypt_cbc(const unsigned char *in_blk, const unsigned char *in_iv, unsigned int num_blk,
+     unsigned char *out_blk, aes_encrypt_ctx cx[1])
+ {
+-	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_encrypt;
++	const struct ccmode_cbc *cbc = AES_CBC_ENCRYPT_MODE;
+ 	cccbc_iv_decl(cbc->block_size, ctx_iv);
+ 
+ 	int rc = cccbc_set_iv(cbc, ctx_iv, in_iv);
+@@ -72,7 +83,7 @@ aes_encrypt(const unsigned char *in_blk, unsigned char *out_blk, aes_encrypt_ctx
+ aes_rval
+ aes_decrypt_key(const unsigned char *key, int key_len, aes_decrypt_ctx cx[1])
+ {
+-	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_decrypt;
++	const struct ccmode_cbc *cbc = AES_CBC_DECRYPT_MODE;
+ 
+ 	/* Make sure the context size for the mode fits in the one we have */
+ 	if (cbc->size > sizeof(aes_decrypt_ctx)) {
+@@ -86,7 +97,7 @@ aes_rval
+ aes_decrypt_cbc(const unsigned char *in_blk, const unsigned char *in_iv, unsigned int num_blk,
+     unsigned char *out_blk, aes_decrypt_ctx cx[1])
+ {
+-	const struct ccmode_cbc *cbc = g_crypto_funcs->ccaes_cbc_decrypt;
++	const struct ccmode_cbc *cbc = AES_CBC_DECRYPT_MODE;
+ 	cccbc_iv_decl(cbc->block_size, ctx_iv);
+ 
+ 	int rc = cccbc_set_iv(cbc, ctx_iv, in_iv);
+diff --git a/libkern/crypto/corecrypto_md5.c b/libkern/crypto/corecrypto_md5.c
+index 242dcdb..e9bbc42 100644
+--- a/libkern/crypto/corecrypto_md5.c
++++ b/libkern/crypto/corecrypto_md5.c
+@@ -17,6 +17,62 @@ setCount(MD5_CTX *ctx, uint64_t count)
+ }
+ 
+ /* Copy a ccdigest ctx into a legacy MD5 context */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * SWEET has no corecrypto kext (g_crypto_funcs stays NULL). MD5 uses
++ * BearSSL's portable implementation (libkern/crypto/sweet_md5.c), with
++ * MD5_CTX carrying exactly its state: chaining value, byte count and the
++ * partial block, converted around each call like the corecrypto path does.
++ */
++#include "sweet_bearssl/inc/bearssl_hash.h"
++
++static void
++MD5ToBr(MD5_CTX *md5_ctx, br_md5_context *br_ctx)
++{
++	br_md5_init(br_ctx);
++	memcpy(br_ctx->val, md5_ctx->state, sizeof(br_ctx->val));
++	br_ctx->count = getCount(md5_ctx);
++	memcpy(br_ctx->buf, md5_ctx->buffer, sizeof(br_ctx->buf));
++}
++
++static void
++BrToMD5(const br_md5_context *br_ctx, MD5_CTX *md5_ctx)
++{
++	memcpy(md5_ctx->state, br_ctx->val, sizeof(md5_ctx->state));
++	setCount(md5_ctx, br_ctx->count);
++	memcpy(md5_ctx->buffer, br_ctx->buf, sizeof(md5_ctx->buffer));
++}
++
++void
++MD5Init(MD5_CTX *ctx)
++{
++	br_md5_context br_ctx;
++
++	br_md5_init(&br_ctx);
++	BrToMD5(&br_ctx, ctx);
++}
++
++void
++MD5Update(MD5_CTX *ctx, const void *data, unsigned int len)
++{
++	br_md5_context br_ctx;
++
++	MD5ToBr(ctx, &br_ctx);
++	br_md5_update(&br_ctx, data, len);
++	BrToMD5(&br_ctx, ctx);
++}
++
++void
++MD5Final(unsigned char digest[MD5_DIGEST_LENGTH], MD5_CTX *ctx)
++{
++	br_md5_context br_ctx;
++
++	MD5ToBr(ctx, &br_ctx);
++	br_md5_out(&br_ctx, digest);
++}
++
++#else /* !ARM64_BOARD_CONFIG_SWEET */
++
+ static void
+ DiToMD5(const struct ccdigest_info *di, struct ccdigest_ctx *di_ctx, MD5_CTX *md5_ctx)
+ {
+@@ -68,3 +124,5 @@ MD5Final(unsigned char digest[MD5_DIGEST_LENGTH], MD5_CTX *ctx)
+ 	MD5ToDi(di, ctx, di_ctx);
+ 	ccdigest_final(di, di_ctx, digest);
+ }
++
++#endif /* !ARM64_BOARD_CONFIG_SWEET */
+diff --git a/libkern/crypto/corecrypto_rand.c b/libkern/crypto/corecrypto_rand.c
+index d46815b..ea2793a 100644
+--- a/libkern/crypto/corecrypto_rand.c
++++ b/libkern/crypto/corecrypto_rand.c
+@@ -30,6 +30,16 @@
+ #include <corecrypto/ccrng.h>
+ #include <libkern/crypto/rand.h>
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * SWEET has no corecrypto kext (g_crypto_funcs stays NULL), but prng_random.c
++ * installs a built-in HMAC-SHA256 DRBG behind read_random(). Fall back to it
++ * so IPsec SPI/IV generation (key_randomfill), NECP, and VM compressor keys
++ * receive cryptographic randomness instead of uninitialized/zero stack bytes.
++ */
++extern void read_random(void *buffer, unsigned int numbytes);
++#endif
++
+ int
+ cc_rand_generate(void *out, size_t outlen)
+ {
+@@ -42,6 +52,19 @@ cc_rand_generate(void *out, size_t outlen)
+ 			error = ccrng_generate(rng_state, outlen, out);
+ 		}
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	else if (out != NULL) {
++		unsigned char *p = (unsigned char *)out;
++		size_t rem = outlen;
++		while (rem > 0) {
++			unsigned int chunk = (rem > (size_t)0x7fffffffu) ? 0x7fffffffu : (unsigned int)rem;
++			read_random(p, chunk);
++			p += chunk;
++			rem -= chunk;
++		}
++		error = 0;
++	}
++#endif
+ 
+ 	return error;
+ }
+diff --git a/libkern/crypto/corecrypto_sha1.c b/libkern/crypto/corecrypto_sha1.c
+index 5fd982b..409533d 100644
+--- a/libkern/crypto/corecrypto_sha1.c
++++ b/libkern/crypto/corecrypto_sha1.c
+@@ -16,6 +16,62 @@ setCount(SHA1_CTX *ctx, uint64_t count)
+ 	ctx->c.b64[0] = count;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * SWEET has no corecrypto kext (g_crypto_funcs stays NULL). SHA-1 uses
++ * BearSSL's portable implementation (libkern/crypto/sweet_sha1.c), with
++ * SHA1_CTX carrying exactly its state: chaining value, byte count and the
++ * partial block, converted around each call like the corecrypto path does.
++ */
++#include "sweet_bearssl/inc/bearssl_hash.h"
++
++static void
++SHA1ToBr(SHA1_CTX *sha1_ctx, br_sha1_context *br_ctx)
++{
++	br_sha1_init(br_ctx);
++	memcpy(br_ctx->val, sha1_ctx->h.b32, sizeof(br_ctx->val));
++	br_ctx->count = getCount(sha1_ctx);
++	memcpy(br_ctx->buf, sha1_ctx->m.b8, sizeof(br_ctx->buf));
++}
++
++static void
++BrToSHA1(const br_sha1_context *br_ctx, SHA1_CTX *sha1_ctx)
++{
++	memcpy(sha1_ctx->h.b32, br_ctx->val, sizeof(sha1_ctx->h.b32));
++	setCount(sha1_ctx, br_ctx->count);
++	memcpy(sha1_ctx->m.b8, br_ctx->buf, sizeof(sha1_ctx->m.b8));
++}
++
++void
++SHA1Init(SHA1_CTX *ctx)
++{
++	br_sha1_context br_ctx;
++
++	br_sha1_init(&br_ctx);
++	BrToSHA1(&br_ctx, ctx);
++}
++
++void
++SHA1Update(SHA1_CTX *ctx, const void *data, size_t len)
++{
++	br_sha1_context br_ctx;
++
++	SHA1ToBr(ctx, &br_ctx);
++	br_sha1_update(&br_ctx, data, len);
++	BrToSHA1(&br_ctx, ctx);
++}
++
++void
++SHA1Final(void *digest, SHA1_CTX *ctx)
++{
++	br_sha1_context br_ctx;
++
++	SHA1ToBr(ctx, &br_ctx);
++	br_sha1_out(&br_ctx, digest);
++}
++
++#else /* !ARM64_BOARD_CONFIG_SWEET */
++
+ /* Copy a ccdigest ctx into a legacy SHA1 context */
+ static void
+ DiToSHA1(const struct ccdigest_info *di, struct ccdigest_ctx *di_ctx, SHA1_CTX *sha1_ctx)
+@@ -69,6 +125,8 @@ SHA1Final(void *digest, SHA1_CTX *ctx)
+ 	ccdigest_final(di, di_ctx, digest);
+ }
+ 
++#endif /* !ARM64_BOARD_CONFIG_SWEET */
++
+ /* This is not publicised in header, but exported in libkern.exports */
+ void SHA1Final_r(SHA1_CTX *context, void *digest);
+ void
+diff --git a/libkern/crypto/corecrypto_sha2.c b/libkern/crypto/corecrypto_sha2.c
+index 7392f0c..c954dd2 100644
+--- a/libkern/crypto/corecrypto_sha2.c
++++ b/libkern/crypto/corecrypto_sha2.c
+@@ -34,38 +34,101 @@
+ 
+ #if defined(CRYPTO_SHA2)
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * SWEET has no corecrypto kext, so g_crypto_funcs stays NULL. SHA-256 uses
++ * XNU's built-in implementation directly, as the SWEET PRNG does; this also
++ * serves code-signing page hashes. SHA-384/512 use BearSSL's portable
++ * implementation (libkern/crypto/sweet_sha2big.c), its context stored in
++ * the caller's SHA384_CTX/SHA512_CTX.
++ */
++#include <corecrypto/ccsha2.h>
++#define SHA256_DI()                     (&ccsha256_ltc_di)
++#define SHA256_INIT(di, ctx)            ccdigest_init(di, ctx)
++#define SHA256_UPDATE(di, ctx, len, d)  ccdigest_update(di, ctx, len, d)
++#else
++#define SHA256_DI()                     (g_crypto_funcs->ccsha256_di)
++#define SHA256_INIT(di, ctx)            g_crypto_funcs->ccdigest_init_fn(di, ctx)
++#define SHA256_UPDATE(di, ctx, len, d)  g_crypto_funcs->ccdigest_update_fn(di, ctx, len, d)
++#endif
++
+ void
+ SHA256_Init(SHA256_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
+-	di = g_crypto_funcs->ccsha256_di;
++	di = SHA256_DI();
+ 
+ 	/* Make sure the context size for the digest info fits in the one we have */
+ 	if (ccdigest_di_size(di) > sizeof(SHA256_CTX)) {
+ 		panic("%s: inconsistent size for SHA256 context", __FUNCTION__);
+ 	}
+ 
+-	g_crypto_funcs->ccdigest_init_fn(di, ctx->ctx);
++	SHA256_INIT(di, ctx->ctx);
+ }
+ 
+ void
+ SHA256_Update(SHA256_CTX *ctx, const void *data, size_t len)
+ {
+ 	const struct ccdigest_info *di;
+-	di = g_crypto_funcs->ccsha256_di;
++	di = SHA256_DI();
+ 
+-	g_crypto_funcs->ccdigest_update_fn(di, ctx->ctx, len, data);
++	SHA256_UPDATE(di, ctx->ctx, len, data);
+ }
+ 
+ void
+ SHA256_Final(void *digest, SHA256_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
+-	di = g_crypto_funcs->ccsha256_di;
++	di = SHA256_DI();
+ 
+ 	ccdigest_final(di, ctx->ctx, digest);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include "sweet_bearssl/inc/bearssl_hash.h"
++
++_Static_assert(sizeof(br_sha384_context) <= sizeof(SHA512_CTX),
++    "BearSSL SHA-384/512 context must fit in SHA512_CTX");
++#define BR_CTX(ctx) ((br_sha384_context *)(void *)(ctx))
++
++void
++SHA384_Init(SHA384_CTX *ctx)
++{
++	br_sha384_init(BR_CTX(ctx));
++}
++
++void
++SHA384_Update(SHA384_CTX *ctx, const void *data, size_t len)
++{
++	br_sha384_update(BR_CTX(ctx), data, len);
++}
++
++void
++SHA384_Final(void *digest, SHA384_CTX *ctx)
++{
++	br_sha384_out(BR_CTX(ctx), digest);
++}
++
++void
++SHA512_Init(SHA512_CTX *ctx)
++{
++	br_sha512_init(BR_CTX(ctx));
++}
++
++void
++SHA512_Update(SHA512_CTX *ctx, const void *data, size_t len)
++{
++	br_sha512_update(BR_CTX(ctx), data, len);
++}
++
++void
++SHA512_Final(void *digest, SHA512_CTX *ctx)
++{
++	br_sha512_out(BR_CTX(ctx), digest);
++}
++
++#else /* !ARM64_BOARD_CONFIG_SWEET */
++
+ void
+ SHA384_Init(SHA384_CTX *ctx)
+ {
+@@ -131,6 +194,8 @@ SHA512_Final(void *digest, SHA512_CTX *ctx)
+ 	ccdigest_final(di, ctx->ctx, digest);
+ }
+ 
++#endif /* !ARM64_BOARD_CONFIG_SWEET */
++
+ #else
+ 
+ /* As these are part of the KPI, we need to stub them out for any kernel configuration that does not support SHA2. */
+diff --git a/libkern/crypto/sweet_aes.c b/libkern/crypto/sweet_aes.c
+new file mode 100644
+index 0000000..21be4eb
+--- /dev/null
++++ b/libkern/crypto/sweet_aes.c
+@@ -0,0 +1,111 @@
++/*
++ * SWEET legacy AES CBC/ECB provider backed by BearSSL's portable bitslice AES.
++ * Upstream sources and MIT license are staged by 0020-stage-bearssl.sh.
++ * No heap, SIMD or CPU crypto extension is needed. Contexts can be copied:
++ * their only pointer is the immutable BearSSL class descriptor.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <libkern/libkern.h>
++#include <libkern/crypto/aes.h>
++#include <corecrypto/ccmode.h>
++#include <corecrypto/cc_error.h>
++#include "sweet_bearssl/inc/bearssl_block.h"
++
++_Static_assert(sizeof(br_aes_ct_cbcenc_keys) <= sizeof(aes_encrypt_ctx),
++    "BearSSL encryption context does not fit the XNU AES ABI");
++_Static_assert(sizeof(br_aes_ct_cbcdec_keys) <= sizeof(aes_decrypt_ctx),
++    "BearSSL decryption context does not fit the XNU AES ABI");
++
++static int
++sweet_aes_encrypt_init(const struct ccmode_cbc *mode, cccbc_ctx *ctx,
++    size_t key_len, const void *key)
++{
++    (void)mode;
++    if (ctx == NULL) {
++        return CCERR_PARAMETER;
++    }
++    cc_clear(sizeof(br_aes_ct_cbcenc_keys), ctx);
++    if (key == NULL || (key_len != 16 && key_len != 24 && key_len != 32)) {
++        return CCERR_PARAMETER;
++    }
++    br_aes_ct_cbcenc_init((br_aes_ct_cbcenc_keys *)(void *)ctx, key, key_len);
++    return CCERR_OK;
++}
++
++static int
++sweet_aes_decrypt_init(const struct ccmode_cbc *mode, cccbc_ctx *ctx,
++    size_t key_len, const void *key)
++{
++    (void)mode;
++    if (ctx == NULL) {
++        return CCERR_PARAMETER;
++    }
++    cc_clear(sizeof(br_aes_ct_cbcdec_keys), ctx);
++    if (key == NULL || (key_len != 16 && key_len != 24 && key_len != 32)) {
++        return CCERR_PARAMETER;
++    }
++    br_aes_ct_cbcdec_init((br_aes_ct_cbcdec_keys *)(void *)ctx, key, key_len);
++    return CCERR_OK;
++}
++
++static int
++sweet_aes_check(const void *ctx, const void *iv, size_t nblocks,
++    const void *in, void *out, unsigned rounds)
++{
++    if (ctx == NULL || iv == NULL ||
++        (rounds != 10 && rounds != 12 && rounds != 14)) {
++        return CCERR_PARAMETER;
++    }
++    if (nblocks > SIZE_MAX / 16) {
++        return CCERR_OVERFLOW;
++    }
++    if (nblocks != 0 && (in == NULL || out == NULL)) {
++        return CCERR_PARAMETER;
++    }
++    return CCERR_OK;
++}
++
++static int
++sweet_aes_encrypt_cbc(const cccbc_ctx *ctx, cccbc_iv *iv, size_t nblocks,
++    const void *in, void *out)
++{
++    const br_aes_ct_cbcenc_keys *key = (const void *)ctx;
++    int error = sweet_aes_check(ctx, iv, nblocks, in, out,
++        key == NULL ? 0 : key->num_rounds);
++    if (error != CCERR_OK || nblocks == 0) {
++        return error;
++    }
++    /* BearSSL is in-place; copy first so both corecrypto API forms work. */
++    memmove(out, in, nblocks * 16);
++    br_aes_ct_cbcenc_run(key, iv, out, nblocks * 16);
++    return CCERR_OK;
++}
++
++static int
++sweet_aes_decrypt_cbc(const cccbc_ctx *ctx, cccbc_iv *iv, size_t nblocks,
++    const void *in, void *out)
++{
++    const br_aes_ct_cbcdec_keys *key = (const void *)ctx;
++    int error = sweet_aes_check(ctx, iv, nblocks, in, out,
++        key == NULL ? 0 : key->num_rounds);
++    if (error != CCERR_OK || nblocks == 0) {
++        return error;
++    }
++    memmove(out, in, nblocks * 16);
++    br_aes_ct_cbcdec_run(key, iv, out, nblocks * 16);
++    return CCERR_OK;
++}
++
++const struct ccmode_cbc sweet_aes_cbc_encrypt = {
++    .size = sizeof(br_aes_ct_cbcenc_keys),
++    .block_size = 16,
++    .init = sweet_aes_encrypt_init,
++    .cbc = sweet_aes_encrypt_cbc,
++};
++const struct ccmode_cbc sweet_aes_cbc_decrypt = {
++    .size = sizeof(br_aes_ct_cbcdec_keys),
++    .block_size = 16,
++    .init = sweet_aes_decrypt_init,
++    .cbc = sweet_aes_decrypt_cbc,
++};
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/libkern/crypto/sweet_aes_ct.c b/libkern/crypto/sweet_aes_ct.c
+new file mode 100644
+index 0000000..684003b
+--- /dev/null
++++ b/libkern/crypto/sweet_aes_ct.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include "sweet_bearssl/src/symcipher/aes_ct.c"
++#endif
+diff --git a/libkern/crypto/sweet_aes_ct_cbcdec.c b/libkern/crypto/sweet_aes_ct_cbcdec.c
+new file mode 100644
+index 0000000..ea26fbb
+--- /dev/null
++++ b/libkern/crypto/sweet_aes_ct_cbcdec.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include "sweet_bearssl/src/symcipher/aes_ct_cbcdec.c"
++#endif
+diff --git a/libkern/crypto/sweet_aes_ct_cbcenc.c b/libkern/crypto/sweet_aes_ct_cbcenc.c
+new file mode 100644
+index 0000000..83ab8c3
+--- /dev/null
++++ b/libkern/crypto/sweet_aes_ct_cbcenc.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include "sweet_bearssl/src/symcipher/aes_ct_cbcenc.c"
++#endif
+diff --git a/libkern/crypto/sweet_aes_ct_dec.c b/libkern/crypto/sweet_aes_ct_dec.c
+new file mode 100644
+index 0000000..52e2d6a
+--- /dev/null
++++ b/libkern/crypto/sweet_aes_ct_dec.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include "sweet_bearssl/src/symcipher/aes_ct_dec.c"
++#endif
+diff --git a/libkern/crypto/sweet_aes_ct_enc.c b/libkern/crypto/sweet_aes_ct_enc.c
+new file mode 100644
+index 0000000..6827157
+--- /dev/null
++++ b/libkern/crypto/sweet_aes_ct_enc.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include "sweet_bearssl/src/symcipher/aes_ct_enc.c"
++#endif
+diff --git a/libkern/crypto/sweet_dec32be.c b/libkern/crypto/sweet_dec32be.c
+new file mode 100644
+index 0000000..7415ae8
+--- /dev/null
++++ b/libkern/crypto/sweet_dec32be.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include "sweet_bearssl/src/codec/dec32be.c"
++#endif
+diff --git a/libkern/crypto/sweet_dec32le.c b/libkern/crypto/sweet_dec32le.c
+new file mode 100644
+index 0000000..cc0414e
+--- /dev/null
++++ b/libkern/crypto/sweet_dec32le.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include "sweet_bearssl/src/codec/dec32le.c"
++#endif
+diff --git a/libkern/crypto/sweet_dec64be.c b/libkern/crypto/sweet_dec64be.c
+new file mode 100644
+index 0000000..15d924c
+--- /dev/null
++++ b/libkern/crypto/sweet_dec64be.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include "sweet_bearssl/src/codec/dec64be.c"
++#endif
+diff --git a/libkern/crypto/sweet_enc32be.c b/libkern/crypto/sweet_enc32be.c
+new file mode 100644
+index 0000000..179919b
+--- /dev/null
++++ b/libkern/crypto/sweet_enc32be.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include "sweet_bearssl/src/codec/enc32be.c"
++#endif
+diff --git a/libkern/crypto/sweet_enc32le.c b/libkern/crypto/sweet_enc32le.c
+new file mode 100644
+index 0000000..ab7dbd1
+--- /dev/null
++++ b/libkern/crypto/sweet_enc32le.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include "sweet_bearssl/src/codec/enc32le.c"
++#endif
+diff --git a/libkern/crypto/sweet_enc64be.c b/libkern/crypto/sweet_enc64be.c
+new file mode 100644
+index 0000000..b9a8e87
+--- /dev/null
++++ b/libkern/crypto/sweet_enc64be.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include "sweet_bearssl/src/codec/enc64be.c"
++#endif
+diff --git a/libkern/crypto/sweet_md5.c b/libkern/crypto/sweet_md5.c
+new file mode 100644
+index 0000000..2832b92
+--- /dev/null
++++ b/libkern/crypto/sweet_md5.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include "sweet_bearssl/src/hash/md5.c"
++#endif
+diff --git a/libkern/crypto/sweet_sha1.c b/libkern/crypto/sweet_sha1.c
+new file mode 100644
+index 0000000..77365ed
+--- /dev/null
++++ b/libkern/crypto/sweet_sha1.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include "sweet_bearssl/src/hash/sha1.c"
++#endif
+diff --git a/libkern/crypto/sweet_sha2big.c b/libkern/crypto/sweet_sha2big.c
+new file mode 100644
+index 0000000..a405254
+--- /dev/null
++++ b/libkern/crypto/sweet_sha2big.c
+@@ -0,0 +1,4 @@
++/* BearSSL sources are fetched at an immutable commit by 0020-stage-bearssl.sh. */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include "sweet_bearssl/src/hash/sha2big.c"
++#endif

@@ -1,0 +1,1390 @@
+Subject: [PATCH] L0: MH2LM / SM8150 machine configuration and pexpert board headers
+
+Layer: 0 (Build System & Machine Configuration)
+Depends on: 0001-build-toolchain-and-dxb-fixes.patch
+License: APSL-2.0 / BSD-2-Clause-Patent
+References: dipa-studio/ios-sweet, wochgn/ios-guacamole
+
+Adds the MH2LM (LG G8X ThinQ, Qualcomm SM8150) machine configuration
+(config/MASTER.arm64.mh2lm along with inherited SWEET/GUACAMOLE configs)
+and pexpert ARM64 board/device headers (board_config.h, MH2LM.h,
+sweet_dev.h, generic_interrupt_controller.h, tlmm_gpio.h).
+
+Files (10):
+ config/MASTER.arm64.guacamole                      | 115 +++++++++
+ config/MASTER.arm64.mh2lm                          | 116 +++++++++
+ config/MASTER.arm64.sweet                          | 120 +++++++++
+ pexpert/pexpert/arm64/GUACAMOLE.h                  |  55 +++++
+ pexpert/pexpert/arm64/MH2LM.h                      |  57 +++++
+ pexpert/pexpert/arm64/SWEET.h                      |  56 +++++
+ pexpert/pexpert/arm64/board_config.h               |  37 +++
+ .../pexpert/arm64/generic_interrupt_controller.h   | 211 ++++++++++++++++
+ pexpert/pexpert/arm64/sweet_dev.h                  | 273 +++++++++++++++++++++
+ pexpert/pexpert/arm64/tlmm_gpio.h                  | 260 ++++++++++++++++++++
+ 10 files changed, 1300 insertions(+)
+---
+diff --git a/config/MASTER.arm64.guacamole b/config/MASTER.arm64.guacamole
+new file mode 100644
+index 0000000..e9b6989
+--- /dev/null
++++ b/config/MASTER.arm64.guacamole
+@@ -0,0 +1,115 @@
++#
++# guacamole (OnePlus 7 Pro, SM8150): the sweet port on a second board.
++# Same options as MASTER.arm64.sweet; the open-source arm64 assembly and
++# pmap come from the same place (nos_arm_asm, nos_arm_pmap). Per-device
++# addresses live in pexpert/pexpert/arm64/sweet_dev.h (kernel) and
++# tools/devices.py (ADT/shim); shim/boards/guacamole.h mirrors them.
++#
++#
++# Mach Operating System
++# Copyright (c) 1986 Carnegie-Mellon University
++# Copyright 2001-2018 Apple Inc.
++#
++# All rights reserved.  The CMU software License Agreement
++# specifies the terms and conditions for use and redistribution.
++#  
++######################################################################
++#
++#  Master Apple configuration file (see the master machine independent
++#  configuration file for a description of the file format).
++#
++######################################################################
++#  
++#  Standard Apple OS Configurations:
++#  -------- ----- -- ---------------
++#
++#  KERNEL_BASE =    [ arm64 config_pmap_ppl medium msgb_large config_requires_u32_munging config_delay_idle_sleep config_proc_udata_storage config_uexc config_darkboot nos_arm_asm nos_arm_pmap ]
++#  KERNEL_RELEASE = [ KERNEL_BASE ]
++#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits ]
++#  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits ]
++#  BSD_BASE =       [ mach_bsd sysv_sem sysv_msg sysv_shm config_netboot config_imageboot psynch config_proc_uuid_policy config_coredump pgo config_personas ]
++#  BSD_RELEASE =    [ BSD_BASE ]
++#  BSD_DEV =        [ BSD_BASE config_vnguard ]
++#  BSD_DEBUG =      [ BSD_BASE config_vnguard ]
++#  FILESYS_BASE =   [ devfs fdesc fifo mockfs sweet_hfs fs_compression config_protect config_mnt_rootsnap config_rosv_startup config_mount_vm config_mount_prebootrecovery config_basesystemroot config_fse quota namedstreams config_imgsrc_access config_triggers config_searchfs config_volfs config_appledouble nullfs bindfs config_mnt_suid config_firmlinks config_dataless_files config_union_mounts config_file_leases ]
++#  FILESYS_RELEASE= [ FILESYS_BASE ]
++#  FILESYS_DEV =    [ FILESYS_BASE config_iocount_trace ]
++#  FILESYS_DEBUG =  [ FILESYS_BASE config_iocount_trace ]
++#  NFS =            [ nfsserver ]
++#  SKYWALK_BASE =   [ skywalk config_nexus_user_pipe config_nexus_kernel_pipe config_nexus_monitor config_nexus_flowswitch config_nexus_netif ]
++#  SKYWALK_RELEASE = [ SKYWALK_BASE ]
++#  SKYWALK_DEV =    [ SKYWALK_BASE ]
++#  SKYWALK_DEBUG =  [ SKYWALK_BASE ]
++#  NETWORKING =     [ inet bpfilter dummynet traffic_mgt sendfile ah_all_crypto bond vlan gif stf ifnet_input_chk config_mbuf_jumbo if_bridge MULTIPATH if_fake remote_vif ]
++#  NETWORKING_RELEASE = [ NETWORKING ]
++#  NETWORKING_DEV = [ NETWORKING_RELEASE packet_mangler if_headless ]
++#  NETWORKING_DEBUG = [ NETWORKING_DEV ]
++#  VPN =            [ ipsec flow_divert necp content_filter ]
++#  PF =             [ pf pflog ]
++#  MULTIPATH =      [ multipath mptcp ]
++#if SOC_CONFIG_t8020 || SOC_IS_VIRTUALIZED
++#  HIBERNATION =    [ ]
++#else /*!(SOC_CONFIG_t8020 || SOC_IS_VIRTUALIZED)*/
++#  HIBERNATION =    [ ]
++#endif /*SOC_CONFIG_t8020 || SOC_IS_VIRTUALIZED*/
++#  IOKIT_BASE =     [ iokit iokitcpp no_kernel_hid config_sleep iokitstats HIBERNATION ]
++#  IOKIT_RELEASE =  [ IOKIT_BASE ]
++#  IOKIT_DEV =      [ IOKIT_BASE iotracking ]
++#  IOKIT_DEBUG =    [ IOKIT_BASE iotracking ]
++#  LIBKERN_BASE =   [ libkerncpp config_blocks config_kec_fips crypto_sha2 config_img4 ]
++#  LIBKERN_RELEASE =[ LIBKERN_BASE zlib ]
++#  LIBKERN_DEV =    [ LIBKERN_BASE zlib iotracking ]
++#  LIBKERN_DEBUG =  [ LIBKERN_BASE zlib iotracking ]
++#  PERF_DBG_BASE =  [ config_dtrace mach_kdp config_serial_kdp kdp_interactive_debugging config_kdp_coredump_encryption config_pervasive_energy PERFMON_BASE kperf kpc ]
++#  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
++#  PERF_DBG_DEV =   [ PERF_DBG_BASE lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace ]
++#  PERF_DBG_DEBUG = [ PERF_DBG_BASE lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace ]
++#if SOC_IS_VIRTUALIZED
++#  PARAVIRT_BASE =  [ config_pv_ticket ]
++#else
++#  PARAVIRT_BASE =  [ ]
++#endif /*SOC_IS_VIRTUALIZED*/
++#  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_arm_pfz config_user_notification phys_write_acct config_service_port_info config_voucher_deprecated PARAVIRT_BASE config_ledger_interval_max ]
++#  MACH_RELEASE =   [ MACH_BASE ]
++#  MACH_DEV =       [ MACH_BASE config_io_accounting importance_trace ]
++#  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug ]
++#  SCHED_BASE =     [ config_sched_traditional config_sched_multiq config_sched_deferred_ast config_clutch config_sched_sfi config_sched_auto_join config_preadopt_tg ]
++#  SCHED_RELEASE =  [ SCHED_BASE ]
++#  SCHED_DEV =      [ SCHED_BASE ]
++#  SCHED_DEBUG =    [ SCHED_BASE config_sched_grrr config_sched_proto ]
++#  VM_BASE =        [ vm_pressure_events memorystatus config_code_decryption encrypted_swap config_deferred_reclaim ]
++#  VM_RELEASE =     [ VM_BASE ]
++#  VM_DEV =         [ VM_BASE dynamic_codesigning pgzalloc ]
++#  VM_DEBUG =       [ VM_BASE dynamic_codesigning pgzalloc ]
++#  VM_KASAN =       [ VM_BASE dynamic_codesigning config_kasan config_ubsan config_kcov config_ksancov kernel_tbi ]
++#  SECURITY =       [ config_macf config_audit kernel_integrity config_csr config_csr_from_dt config_setuid config_kas_info config_secure_bsd_root config_arcade config_supplemental_signatures second_static_trust_cache reslide_shared_cache ]
++#  BASE =           [ PF VPN SECURITY NFS ]
++#  RELEASE =        [ BASE KERNEL_RELEASE BSD_RELEASE FILESYS_RELEASE SKYWALK_RELEASE NETWORKING_RELEASE IOKIT_RELEASE LIBKERN_RELEASE    PERF_DBG_RELEASE MACH_RELEASE SCHED_RELEASE VM_RELEASE ]
++#  DEVELOPMENT =    [ BASE KERNEL_DEV     BSD_DEV     FILESYS_DEV     SKYWALK_DEV     NETWORKING_DEV     IOKIT_DEV     LIBKERN_DEV        PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_DEV     ]
++#  DEBUG =          [ BASE KERNEL_DEBUG   BSD_DEBUG   FILESYS_DEBUG   SKYWALK_DEBUG   NETWORKING_DEBUG   IOKIT_DEBUG   LIBKERN_DEBUG      PERF_DBG_DEBUG   MACH_DEBUG   SCHED_DEBUG   VM_DEBUG   ]
++#  KASAN =          [ BASE KERNEL_DEV     BSD_DEV     FILESYS_DEV     SKYWALK_DEV     NETWORKING_DEV     IOKIT_DEV     LIBKERN_DEV        PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_KASAN   ]
++#
++######################################################################
++#
++machine		"arm64"						# <arm64>
++
++makeoptions	OSFMK_MACHINE = "arm64"				# <mach>
++
++options		COUNT_SYSCALLS		# count bsd system calls 	# <countcalls>
++options     TRASH_VFP_ON_SAVE   # <debug,trash_vfp>
++options		ALTERNATE_DEBUGGER	# <alternate_debugger>
++
++options   CONFIG_VNODES=1024		# <xsmall>
++
++options   CONFIG_FREEZE_SUSPENDED_MIN=4		# <xsmall>
++
++options	  CONFIG_MACH_APPROXIMATE_TIME
++
++options   CONFIG_KERNEL_INTEGRITY		# <kernel_integrity>
++
++options CONFIG_MACF_LAZY_VNODE_LABELS   # Turn on labels, don't preallocate
++
++options CONFIG_HYPERVISOR_PUBLIC   # unrestricted entitlement for hypervisor
++
++options   CONFIG_RESLIDE_SHARED_CACHE		# <reslide_shared_cache>
++options   CONFIG_KERNEL_TBI		# <kernel_tbi>
+diff --git a/config/MASTER.arm64.mh2lm b/config/MASTER.arm64.mh2lm
+new file mode 100644
+index 0000000..4a84453
+--- /dev/null
++++ b/config/MASTER.arm64.mh2lm
+@@ -0,0 +1,116 @@
++#
++# mh2lm (LG G8X ThinQ, SM8150): the sweet port on a third board, a copy of
++# MASTER.arm64.guacamole (same SoC).
++# Same options as MASTER.arm64.sweet; the open-source arm64 assembly and
++# pmap come from the same place (nos_arm_asm, nos_arm_pmap). Per-device
++# addresses live in pexpert/pexpert/arm64/sweet_dev.h (kernel) and
++# tools/devices.py (ADT/shim); shim/boards/guacamole.h mirrors them.
++#
++#
++# Mach Operating System
++# Copyright (c) 1986 Carnegie-Mellon University
++# Copyright 2001-2018 Apple Inc.
++#
++# All rights reserved.  The CMU software License Agreement
++# specifies the terms and conditions for use and redistribution.
++#  
++######################################################################
++#
++#  Master Apple configuration file (see the master machine independent
++#  configuration file for a description of the file format).
++#
++######################################################################
++#  
++#  Standard Apple OS Configurations:
++#  -------- ----- -- ---------------
++#
++#  KERNEL_BASE =    [ arm64 config_pmap_ppl medium msgb_large config_requires_u32_munging config_delay_idle_sleep config_proc_udata_storage config_uexc config_darkboot nos_arm_asm nos_arm_pmap ]
++#  KERNEL_RELEASE = [ KERNEL_BASE ]
++#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits ]
++#  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits ]
++#  BSD_BASE =       [ mach_bsd sysv_sem sysv_msg sysv_shm config_netboot config_imageboot psynch config_proc_uuid_policy config_coredump pgo config_personas ]
++#  BSD_RELEASE =    [ BSD_BASE ]
++#  BSD_DEV =        [ BSD_BASE config_vnguard ]
++#  BSD_DEBUG =      [ BSD_BASE config_vnguard ]
++#  FILESYS_BASE =   [ devfs fdesc fifo mockfs sweet_hfs fs_compression config_protect config_mnt_rootsnap config_rosv_startup config_mount_vm config_mount_prebootrecovery config_basesystemroot config_fse quota namedstreams config_imgsrc_access config_triggers config_searchfs config_volfs config_appledouble nullfs bindfs config_mnt_suid config_firmlinks config_dataless_files config_union_mounts config_file_leases ]
++#  FILESYS_RELEASE= [ FILESYS_BASE ]
++#  FILESYS_DEV =    [ FILESYS_BASE config_iocount_trace ]
++#  FILESYS_DEBUG =  [ FILESYS_BASE config_iocount_trace ]
++#  NFS =            [ nfsserver ]
++#  SKYWALK_BASE =   [ skywalk config_nexus_user_pipe config_nexus_kernel_pipe config_nexus_monitor config_nexus_flowswitch config_nexus_netif ]
++#  SKYWALK_RELEASE = [ SKYWALK_BASE ]
++#  SKYWALK_DEV =    [ SKYWALK_BASE ]
++#  SKYWALK_DEBUG =  [ SKYWALK_BASE ]
++#  NETWORKING =     [ inet bpfilter dummynet traffic_mgt sendfile ah_all_crypto bond vlan gif stf ifnet_input_chk config_mbuf_jumbo if_bridge MULTIPATH if_fake remote_vif ]
++#  NETWORKING_RELEASE = [ NETWORKING ]
++#  NETWORKING_DEV = [ NETWORKING_RELEASE packet_mangler if_headless ]
++#  NETWORKING_DEBUG = [ NETWORKING_DEV ]
++#  VPN =            [ ipsec flow_divert necp content_filter ]
++#  PF =             [ pf pflog ]
++#  MULTIPATH =      [ multipath mptcp ]
++#if SOC_CONFIG_t8020 || SOC_IS_VIRTUALIZED
++#  HIBERNATION =    [ ]
++#else /*!(SOC_CONFIG_t8020 || SOC_IS_VIRTUALIZED)*/
++#  HIBERNATION =    [ ]
++#endif /*SOC_CONFIG_t8020 || SOC_IS_VIRTUALIZED*/
++#  IOKIT_BASE =     [ iokit iokitcpp no_kextd no_kernel_hid config_sleep iokitstats HIBERNATION ]
++#  IOKIT_RELEASE =  [ IOKIT_BASE ]
++#  IOKIT_DEV =      [ IOKIT_BASE iotracking ]
++#  IOKIT_DEBUG =    [ IOKIT_BASE iotracking ]
++#  LIBKERN_BASE =   [ libkerncpp config_blocks config_kec_fips crypto_sha2 config_img4 ]
++#  LIBKERN_RELEASE =[ LIBKERN_BASE zlib ]
++#  LIBKERN_DEV =    [ LIBKERN_BASE zlib iotracking ]
++#  LIBKERN_DEBUG =  [ LIBKERN_BASE zlib iotracking ]
++#  PERF_DBG_BASE =  [ config_dtrace mach_kdp config_serial_kdp kdp_interactive_debugging config_kdp_coredump_encryption config_pervasive_energy PERFMON_BASE kperf kpc ]
++#  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
++#  PERF_DBG_DEV =   [ PERF_DBG_BASE lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace ]
++#  PERF_DBG_DEBUG = [ PERF_DBG_BASE lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace ]
++#if SOC_IS_VIRTUALIZED
++#  PARAVIRT_BASE =  [ config_pv_ticket ]
++#else
++#  PARAVIRT_BASE =  [ ]
++#endif /*SOC_IS_VIRTUALIZED*/
++#  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_arm_pfz config_user_notification phys_write_acct config_service_port_info config_voucher_deprecated PARAVIRT_BASE config_ledger_interval_max ]
++#  MACH_RELEASE =   [ MACH_BASE ]
++#  MACH_DEV =       [ MACH_BASE config_io_accounting importance_trace ]
++#  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug ]
++#  SCHED_BASE =     [ config_sched_traditional config_sched_multiq config_sched_deferred_ast config_clutch config_sched_sfi config_sched_auto_join config_preadopt_tg ]
++#  SCHED_RELEASE =  [ SCHED_BASE ]
++#  SCHED_DEV =      [ SCHED_BASE ]
++#  SCHED_DEBUG =    [ SCHED_BASE config_sched_grrr config_sched_proto ]
++#  VM_BASE =        [ vm_pressure_events memorystatus config_code_decryption encrypted_swap config_deferred_reclaim ]
++#  VM_RELEASE =     [ VM_BASE ]
++#  VM_DEV =         [ VM_BASE dynamic_codesigning pgzalloc ]
++#  VM_DEBUG =       [ VM_BASE dynamic_codesigning pgzalloc ]
++#  VM_KASAN =       [ VM_BASE dynamic_codesigning config_kasan config_ubsan config_kcov config_ksancov kernel_tbi ]
++#  SECURITY =       [ config_macf config_audit kernel_integrity config_csr config_csr_from_dt config_setuid config_kas_info config_secure_bsd_root config_arcade config_supplemental_signatures second_static_trust_cache reslide_shared_cache ]
++#  BASE =           [ PF VPN SECURITY NFS ]
++#  RELEASE =        [ BASE KERNEL_RELEASE BSD_RELEASE FILESYS_RELEASE SKYWALK_RELEASE NETWORKING_RELEASE IOKIT_RELEASE LIBKERN_RELEASE    PERF_DBG_RELEASE MACH_RELEASE SCHED_RELEASE VM_RELEASE ]
++#  DEVELOPMENT =    [ BASE KERNEL_DEV     BSD_DEV     FILESYS_DEV     SKYWALK_DEV     NETWORKING_DEV     IOKIT_DEV     LIBKERN_DEV        PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_DEV     ]
++#  DEBUG =          [ BASE KERNEL_DEBUG   BSD_DEBUG   FILESYS_DEBUG   SKYWALK_DEBUG   NETWORKING_DEBUG   IOKIT_DEBUG   LIBKERN_DEBUG      PERF_DBG_DEBUG   MACH_DEBUG   SCHED_DEBUG   VM_DEBUG   ]
++#  KASAN =          [ BASE KERNEL_DEV     BSD_DEV     FILESYS_DEV     SKYWALK_DEV     NETWORKING_DEV     IOKIT_DEV     LIBKERN_DEV        PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_KASAN   ]
++#
++######################################################################
++#
++machine		"arm64"						# <arm64>
++
++makeoptions	OSFMK_MACHINE = "arm64"				# <mach>
++
++options		COUNT_SYSCALLS		# count bsd system calls 	# <countcalls>
++options     TRASH_VFP_ON_SAVE   # <debug,trash_vfp>
++options		ALTERNATE_DEBUGGER	# <alternate_debugger>
++
++options   CONFIG_VNODES=1024		# <xsmall>
++
++options   CONFIG_FREEZE_SUSPENDED_MIN=4		# <xsmall>
++
++options	  CONFIG_MACH_APPROXIMATE_TIME
++
++options   CONFIG_KERNEL_INTEGRITY		# <kernel_integrity>
++
++options CONFIG_MACF_LAZY_VNODE_LABELS   # Turn on labels, don't preallocate
++
++options CONFIG_HYPERVISOR_PUBLIC   # unrestricted entitlement for hypervisor
++
++options   CONFIG_RESLIDE_SHARED_CACHE		# <reslide_shared_cache>
++options   CONFIG_KERNEL_TBI		# <kernel_tbi>
+diff --git a/config/MASTER.arm64.sweet b/config/MASTER.arm64.sweet
+new file mode 100644
+index 0000000..feeaf92
+--- /dev/null
++++ b/config/MASTER.arm64.sweet
+@@ -0,0 +1,120 @@
++#
++# sweet (Redmi Note 10 Pro, SM7150): MASTER.arm64.MacOSX plus the open-source
++# arm64 assembly and pmap (nos_arm_asm, nos_arm_pmap). Apple's own SoC configs
++# link those from the KDK's closed lib<SOC>.os.<CONFIG>.a instead, which is
++# arm64e and Apple-silicon specific. kperf/kpc stay (xnu does not build without
++# kperf); osfmk/arm64/kpc.c is a stub with no hardware counters.
++#
++#
++# Mach Operating System
++# Copyright (c) 1986 Carnegie-Mellon University
++# Copyright 2001-2018 Apple Inc.
++#
++# All rights reserved.  The CMU software License Agreement
++# specifies the terms and conditions for use and redistribution.
++#  
++######################################################################
++#
++#  Master Apple configuration file (see the master machine independent
++#  configuration file for a description of the file format).
++#
++######################################################################
++#  
++#  Standard Apple OS Configurations:
++#  -------- ----- -- ---------------
++#
++#  KERNEL_BASE =    [ arm64 config_pmap_ppl medium msgb_large config_requires_u32_munging config_delay_idle_sleep config_proc_udata_storage config_uexc config_darkboot nos_arm_asm nos_arm_pmap ]
++#  KERNEL_RELEASE = [ KERNEL_BASE ]
++#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_proc_resource_limits ]
++#  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_proc_resource_limits ]
++#  BSD_BASE =       [ mach_bsd sysv_sem sysv_msg sysv_shm config_netboot config_imageboot psynch config_proc_uuid_policy config_coredump pgo config_personas ]
++#  BSD_RELEASE =    [ BSD_BASE ]
++#  BSD_DEV =        [ BSD_BASE config_vnguard ]
++#  BSD_DEBUG =      [ BSD_BASE config_vnguard ]
++#  FILESYS_BASE =   [ devfs fdesc fifo mockfs sweet_hfs fs_compression config_protect config_mnt_rootsnap config_rosv_startup config_mount_vm config_mount_prebootrecovery config_basesystemroot config_fse quota namedstreams config_imgsrc_access config_triggers config_searchfs config_volfs config_appledouble nullfs bindfs config_mnt_suid config_firmlinks config_dataless_files config_union_mounts config_file_leases ]
++#  FILESYS_RELEASE= [ FILESYS_BASE ]
++#  FILESYS_DEV =    [ FILESYS_BASE config_iocount_trace ]
++#  FILESYS_DEBUG =  [ FILESYS_BASE config_iocount_trace ]
++#  NFS =            [ nfsserver ]
++#  SKYWALK_BASE =   [ skywalk config_nexus_user_pipe config_nexus_kernel_pipe config_nexus_monitor config_nexus_flowswitch config_nexus_netif ]
++#  SKYWALK_RELEASE = [ SKYWALK_BASE ]
++#  SKYWALK_DEV =    [ SKYWALK_BASE ]
++#  SKYWALK_DEBUG =  [ SKYWALK_BASE ]
++#  NETWORKING =     [ inet bpfilter dummynet traffic_mgt sendfile ah_all_crypto bond vlan gif stf ifnet_input_chk config_mbuf_jumbo if_bridge MULTIPATH if_fake remote_vif ]
++#  NETWORKING_RELEASE = [ NETWORKING ]
++#  NETWORKING_DEV = [ NETWORKING_RELEASE packet_mangler if_headless ]
++#  NETWORKING_DEBUG = [ NETWORKING_DEV ]
++#  VPN =            [ ipsec flow_divert necp content_filter ]
++#  PF =             [ pf pflog ]
++#  MULTIPATH =      [ multipath mptcp ]
++#if SOC_CONFIG_t8020 || SOC_IS_VIRTUALIZED
++#  HIBERNATION =    [ ]
++#else /*!(SOC_CONFIG_t8020 || SOC_IS_VIRTUALIZED)*/
++#  HIBERNATION =    [ ]
++#endif /*SOC_CONFIG_t8020 || SOC_IS_VIRTUALIZED*/
++#  IOKIT_BASE =     [ iokit iokitcpp no_kernel_hid config_sleep iokitstats HIBERNATION ]
++#  IOKIT_RELEASE =  [ IOKIT_BASE ]
++#  IOKIT_DEV =      [ IOKIT_BASE iotracking ]
++#  IOKIT_DEBUG =    [ IOKIT_BASE iotracking ]
++#  LIBKERN_BASE =   [ libkerncpp config_blocks config_kec_fips crypto_sha2 config_img4 ]
++#  LIBKERN_RELEASE =[ LIBKERN_BASE zlib ]
++#  LIBKERN_DEV =    [ LIBKERN_BASE zlib iotracking ]
++#  LIBKERN_DEBUG =  [ LIBKERN_BASE zlib iotracking ]
++#  PERF_DBG_BASE =  [ config_dtrace mach_kdp config_serial_kdp kdp_interactive_debugging config_kdp_coredump_encryption config_pervasive_energy PERFMON_BASE kperf kpc ]
++#  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
++#  PERF_DBG_DEV =   [ PERF_DBG_BASE lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace ]
++#  PERF_DBG_DEBUG = [ PERF_DBG_BASE lock_stats zleaks alternate_debugger sched_hygiene_debug config_debug_syscall_rejection config_iotrace ]
++#if SOC_IS_VIRTUALIZED
++#  PARAVIRT_BASE =  [ config_pv_ticket ]
++#else
++#  PARAVIRT_BASE =  [ ]
++#endif /*SOC_IS_VIRTUALIZED*/
++#  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_arm_pfz config_user_notification phys_write_acct config_service_port_info config_voucher_deprecated PARAVIRT_BASE config_ledger_interval_max ]
++#  MACH_RELEASE =   [ MACH_BASE ]
++#  MACH_DEV =       [ MACH_BASE config_io_accounting importance_trace ]
++#  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug ]
++#  SCHED_BASE =     [ config_sched_traditional config_sched_multiq config_sched_deferred_ast config_clutch config_sched_sfi config_sched_auto_join config_preadopt_tg ]
++#  SCHED_RELEASE =  [ SCHED_BASE ]
++#  SCHED_DEV =      [ SCHED_BASE ]
++#  SCHED_DEBUG =    [ SCHED_BASE config_sched_grrr config_sched_proto ]
++#  VM_BASE =        [ vm_pressure_events memorystatus config_code_decryption encrypted_swap config_deferred_reclaim ]
++#  VM_RELEASE =     [ VM_BASE ]
++#  VM_DEV =         [ VM_BASE dynamic_codesigning pgzalloc ]
++#  VM_DEBUG =       [ VM_BASE dynamic_codesigning pgzalloc ]
++#  VM_KASAN =       [ VM_BASE dynamic_codesigning config_kasan config_ubsan config_kcov config_ksancov kernel_tbi ]
++#  SECURITY =       [ config_macf config_audit kernel_integrity config_csr config_csr_from_dt config_setuid config_kas_info config_secure_bsd_root config_arcade config_supplemental_signatures second_static_trust_cache reslide_shared_cache ]
++#  BASE =           [ PF VPN SECURITY NFS ]
++#  RELEASE =        [ BASE KERNEL_RELEASE BSD_RELEASE FILESYS_RELEASE SKYWALK_RELEASE NETWORKING_RELEASE IOKIT_RELEASE LIBKERN_RELEASE    PERF_DBG_RELEASE MACH_RELEASE SCHED_RELEASE VM_RELEASE ]
++#  DEVELOPMENT =    [ BASE KERNEL_DEV     BSD_DEV     FILESYS_DEV     SKYWALK_DEV     NETWORKING_DEV     IOKIT_DEV     LIBKERN_DEV        PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_DEV     ]
++#  DEBUG =          [ BASE KERNEL_DEBUG   BSD_DEBUG   FILESYS_DEBUG   SKYWALK_DEBUG   NETWORKING_DEBUG   IOKIT_DEBUG   LIBKERN_DEBUG      PERF_DBG_DEBUG   MACH_DEBUG   SCHED_DEBUG   VM_DEBUG   ]
++#  KASAN =          [ BASE KERNEL_DEV     BSD_DEV     FILESYS_DEV     SKYWALK_DEV     NETWORKING_DEV     IOKIT_DEV     LIBKERN_DEV        PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_KASAN   ]
++#
++######################################################################
++#
++machine		"arm64"						# <arm64>
++
++makeoptions	OSFMK_MACHINE = "arm64"				# <mach>
++
++options		COUNT_SYSCALLS		# count bsd system calls 	# <countcalls>
++options     TRASH_VFP_ON_SAVE   # <debug,trash_vfp>
++# SWEET: the iOS userland (usermanagerd, launchd, XPC services) calls the
++# persona() syscall (494) to create the kernel personas 99/199; sys_persona.c
++# is "optional config_personas" in bsd/conf/files.
++options     config_personas
++
++options		ALTERNATE_DEBUGGER	# <alternate_debugger>
++
++options   CONFIG_VNODES=1024		# <xsmall>
++
++options   CONFIG_FREEZE_SUSPENDED_MIN=4		# <xsmall>
++
++options	  CONFIG_MACH_APPROXIMATE_TIME
++
++options   CONFIG_KERNEL_INTEGRITY		# <kernel_integrity>
++
++options CONFIG_MACF_LAZY_VNODE_LABELS   # Turn on labels, don't preallocate
++
++options CONFIG_HYPERVISOR_PUBLIC   # unrestricted entitlement for hypervisor
++
++options   CONFIG_RESLIDE_SHARED_CACHE		# <reslide_shared_cache>
++options   CONFIG_KERNEL_TBI		# <kernel_tbi>
+diff --git a/pexpert/pexpert/arm64/GUACAMOLE.h b/pexpert/pexpert/arm64/GUACAMOLE.h
+new file mode 100644
+index 0000000..563ff60
+--- /dev/null
++++ b/pexpert/pexpert/arm64/GUACAMOLE.h
+@@ -0,0 +1,55 @@
++/*
++ * Board config for the OnePlus 7 Pro ("guacamole", Qualcomm SM8150 /
++ * Snapdragon 855): Kryo 485 = 4x Cortex-A55 + 4x Cortex-A76, ARMv8.2,
++ * no PAC. Same platform class as sweet (SM7150): generic ARM, 16K pages,
++ * GICv3 with two security states (every interrupt, including the timer,
++ * is a Group 1 IRQ taken through sleh_irq()).
++ *
++ * Per-device addresses (framebuffer, SPMI, RPMh, USB) live in
++ * pexpert/pexpert/arm64/sweet_dev.h, not here.
++ */
++
++#ifndef _PEXPERT_ARM64_GUACAMOLE_H
++#define _PEXPERT_ARM64_GUACAMOLE_H
++
++#define NO_MONITOR                1
++#define NO_ECORE                  1
++
++#define SWEET                     1
++
++/*
++ * All eight cores (four A55 + four A76, Kryo 485) as one homogeneous SMP
++ * cluster: cpus=N is clamped here. PSCI CPU_ON, 64-byte lines; the
++ * scheduler does not know the A76s are faster (no AMP/P-E clusters yet).
++ */
++#define SWEET_SMP_MAX_CPUS         8
++
++#define ARM_ARCH_TIMER
++#define __ARM_ARCH__              8
++#define __ARM_VMSA__              8
++#define __ARM_VFP__               4
++#define __ARM_COHERENT_CACHE__    1
++#define __ARM_DEBUG__             7
++#define __ARM_ENABLE_SWAP__       1
++#define __ARM_V8_CRYPTO_EXTENSIONS__ 1
++#define __ARM_PAN_AVAILABLE__     1
++#define __ARM_16K_PG__            1
++
++#define HAS_GIC_V3                1
++
++#ifndef ASSEMBLER
++#define PLATFORM_PANIC_LOG_DISABLED
++#endif /* ! ASSEMBLER */
++
++/*
++ * Qualcomm PPI numbering (secure phys, phys, virt, hyp = 1/2/3/0) instead
++ * of the usual 13/14/11/10: the virtual timer XNU uses (CNTV) is 16+3.
++ * Must match the virtual-timer-intid the ADT publishes for /gic.
++ */
++#define SWEET_VTIMER_INTID        19
++#define SWEET_IPI_SGI             1       // SGI used for cross-CPU signals
++
++/* GICv3 register layout and the board-facing controller API. */
++#include <pexpert/arm64/generic_interrupt_controller.h>
++
++#endif /* ! _PEXPERT_ARM64_GUACAMOLE_H */
+diff --git a/pexpert/pexpert/arm64/MH2LM.h b/pexpert/pexpert/arm64/MH2LM.h
+new file mode 100644
+index 0000000..1bf6a3f
+--- /dev/null
++++ b/pexpert/pexpert/arm64/MH2LM.h
+@@ -0,0 +1,57 @@
++/*
++ * Board config for the LG G8X ThinQ ("mh2lm", Qualcomm SM8150 /
++ * Snapdragon 855): Kryo 485 = 4x Cortex-A55 + 4x Cortex-A76, ARMv8.2,
++ * no PAC. Same platform class as sweet (SM7150): generic ARM, 16K pages,
++ * GICv3 with two security states (every interrupt, including the timer,
++ * is a Group 1 IRQ taken through sleh_irq()).
++ *
++ * Per-device addresses (framebuffer, SPMI, RPMh, USB) live in
++ * pexpert/pexpert/arm64/sweet_dev.h, not here.
++ */
++
++#ifndef _PEXPERT_ARM64_MH2LM_H
++#define _PEXPERT_ARM64_MH2LM_H
++
++#define NO_MONITOR                1
++
++#define SWEET                     1
++
++/*
++ * Kryo 485 AMP Big.LITTLE topology (8 cores across 2 clusters):
++ *   - Cluster 0 (E-cores): cpu0..3 = 4x Cortex-A55 Silver (MPIDR 0x000..0x300)
++ *   - Cluster 1 (P-cores): cpu4..7 = 3x Cortex-A76 Gold + 1x Prime (0x400..0x700)
++ * Native iOS sched_amp places foreground UI/WebKit/backboardd on P-cores while
++ * keeping kernel/background/utility threads and GIC SPIs on E-cores.
++ */
++#define __ARM_AMP__               1
++#define SWEET_SMP_MAX_CPUS        8
++
++#define ARM_ARCH_TIMER
++#define __ARM_ARCH__              8
++#define __ARM_VMSA__              8
++#define __ARM_VFP__               4
++#define __ARM_COHERENT_CACHE__    1
++#define __ARM_DEBUG__             7
++#define __ARM_ENABLE_SWAP__       1
++#define __ARM_V8_CRYPTO_EXTENSIONS__ 1
++#define __ARM_PAN_AVAILABLE__     1
++#define __ARM_16K_PG__            1
++
++#define HAS_GIC_V3                1
++
++#ifndef ASSEMBLER
++#define PLATFORM_PANIC_LOG_DISABLED
++#endif /* ! ASSEMBLER */
++
++/*
++ * Qualcomm PPI numbering (secure phys, phys, virt, hyp = 1/2/3/0) instead
++ * of the usual 13/14/11/10: the virtual timer XNU uses (CNTV) is 16+3.
++ * Must match the virtual-timer-intid the ADT publishes for /gic.
++ */
++#define SWEET_VTIMER_INTID        19
++#define SWEET_IPI_SGI             1       // SGI used for cross-CPU signals
++
++/* GICv3 register layout and the board-facing controller API. */
++#include <pexpert/arm64/generic_interrupt_controller.h>
++
++#endif /* ! _PEXPERT_ARM64_MH2LM_H */
+diff --git a/pexpert/pexpert/arm64/SWEET.h b/pexpert/pexpert/arm64/SWEET.h
+new file mode 100644
+index 0000000..5c9c2a7
+--- /dev/null
++++ b/pexpert/pexpert/arm64/SWEET.h
+@@ -0,0 +1,56 @@
++/*
++ * Board config for the Redmi Note 10 Pro ("sweet", Qualcomm SM7150 /
++ * Snapdragon 732G): Kryo 470 = Cortex-A76 + Cortex-A55, ARMv8.2, no PAC.
++ *
++ * Generic ARM like BCM2837 (no APPLE_ARM64_ARCH_FAMILY: none of Apple's
++ * implementation-defined system registers exist), 16K pages and GICv3 like
++ * VMAPPLE. Unlike VMAPPLE the GIC has two security states (GICD_TYPER
++ * SecurityExtn=1): Group 0 belongs to TrustZone, so every interrupt,
++ * including the timer, is a Group 1 IRQ taken through sleh_irq().
++ */
++
++#ifndef _PEXPERT_ARM64_SWEET_H
++#define _PEXPERT_ARM64_SWEET_H
++
++#define NO_MONITOR                1
++#define NO_ECORE                  1
++
++#define SWEET                     1
++
++/*
++ * All eight cores (six A55 + two A76) as one homogeneous SMP cluster:
++ * cpus=N is clamped here. Same ISA level (ARMv8.2), 64-byte lines, PSCI
++ * CPU_ON; the scheduler does not know the A76s are faster (no AMP/P-E
++ * clusters yet).
++ */
++#define SWEET_SMP_MAX_CPUS         8
++
++#define ARM_ARCH_TIMER
++#define __ARM_ARCH__              8
++#define __ARM_VMSA__              8
++#define __ARM_VFP__               4
++#define __ARM_COHERENT_CACHE__    1
++#define __ARM_DEBUG__             7
++#define __ARM_ENABLE_SWAP__       1
++#define __ARM_V8_CRYPTO_EXTENSIONS__ 1
++#define __ARM_PAN_AVAILABLE__     1
++#define __ARM_16K_PG__            1
++
++#define HAS_GIC_V3                1
++
++#ifndef ASSEMBLER
++#define PLATFORM_PANIC_LOG_DISABLED
++#endif /* ! ASSEMBLER */
++
++/*
++ * Qualcomm numbers the architected timer PPIs 1/2/3/0 (secure phys, phys,
++ * virt, hyp) instead of the usual 13/14/11/10: the virtual timer XNU uses
++ * (CNTV) is INTID 16 + 3 = 19.
++ */
++#define SWEET_VTIMER_INTID        19
++#define SWEET_IPI_SGI             1       // SGI used for cross-CPU signals
++
++/* GICv3 register layout and the board-facing controller API. */
++#include <pexpert/arm64/generic_interrupt_controller.h>
++
++#endif /* ! _PEXPERT_ARM64_SWEET_H */
+diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
+index 9454534..0cd8d9c 100644
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -97,6 +97,43 @@
+ #define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
+ #endif  /* ARM64_BOARD_CONFIG_BCM2837 */
+ 
++#ifdef ARM64_BOARD_CONFIG_SWEET
++#include <pexpert/arm64/SWEET.h>
++
++#define MAX_L2_CLINE                   6
++#define MAX_CPUS                       8
++#define MAX_CPU_CLUSTERS               1
++
++#define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
++
++#endif  /* ARM64_BOARD_CONFIG_SWEET */
++
++#ifdef ARM64_BOARD_CONFIG_GUACAMOLE
++#include <pexpert/arm64/GUACAMOLE.h>
++
++#define MAX_L2_CLINE                   6
++#define MAX_CPUS                       8
++#define MAX_CPU_CLUSTERS               1
++
++#define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
++
++#endif  /* ARM64_BOARD_CONFIG_GUACAMOLE */
++
++#ifdef ARM64_BOARD_CONFIG_MH2LM
++#include <pexpert/arm64/MH2LM.h>
++
++#define MAX_L2_CLINE                   6
++#define MAX_CPUS                       8
++#define MAX_CPU_CLUSTERS               2
++
++#define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
++
++#endif  /* ARM64_BOARD_CONFIG_MH2LM */
++
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_GUACAMOLE)
++#include <pexpert/arm64/sweet_dev.h>
++#endif
++
+ #ifdef ARM64_BOARD_CONFIG_VMAPPLE
+ #include <pexpert/arm64/VMAPPLE.h>
+ 
+diff --git a/pexpert/pexpert/arm64/generic_interrupt_controller.h b/pexpert/pexpert/arm64/generic_interrupt_controller.h
+new file mode 100644
+index 0000000..74f94c0
+--- /dev/null
++++ b/pexpert/pexpert/arm64/generic_interrupt_controller.h
+@@ -0,0 +1,211 @@
++/*
++ * GICv3 register layout for the sweet platform, the interrupt specifier the
++ * ADT will carry, and the board-facing API of the controller that owns the
++ * distributor.
++ *
++ * The phone boots with TrustZone alive: Group 0 belongs to the secure world,
++ * every interrupt the non-secure side receives is Group 1 and is taken as an
++ * IRQ through ICC_IAR1_EL1. This header used to be duplicated in SWEET.h,
++ * MH2LM.h and GUACAMOLE.h; it is the single definition now.
++ *
++ * GenericInterruptController (iokit/Kernel/arm/GenericInterruptController.cpp)
++ * is an IOInterruptController subclass and the only writer of these registers
++ * outside pe_fiq.c: a driver registers an INTID and asks for it to be enabled
++ * instead of programming GICD/GICR itself.
++ */
++
++#ifndef _PEXPERT_ARM64_GENERIC_INTERRUPT_CONTROLLER_H
++#define _PEXPERT_ARM64_GENERIC_INTERRUPT_CONTROLLER_H
++
++/* ---------------------------------------------------------------- INTIDs */
++
++#define GIC_INTID_SGI_FIRST        0
++#define GIC_INTID_SGI_LAST         15
++#define GIC_INTID_PPI_FIRST        16
++#define GIC_INTID_PPI_LAST         31
++#define GIC_INTID_SPI_FIRST        32
++#define GIC_INTID_SPI_LAST         1019
++#define GIC_INTID_SPECIAL_FIRST    1020    /* 1020..1023 are not real sources */
++#define GIC_SPURIOUS_IRQ           1023    /* IRQ no. for GIC spurious interrupt */
++
++/* ----------------------------------------------------------- Distributor */
++
++#define GICD_CTLR                  0x0000
++#define GICD_CTLR_ENABLEGRP1       0x0001    /* Group 1 (non-secure) interrupts */
++#define GICD_CTLR_ENABLEGRP1A      0x0002    /* Group 1 to EL1 (no EL2 guest) */
++#define GICD_CTLR_ARE_NS           0x0010    /* affinity routing, non-secure */
++#define GICD_CTLR_RWP              0x80000000
++
++#define GICD_TYPER                 0x0004
++#define GICD_TYPER_LINES_MASK      0x001f    /* (n + 1) * 32 interrupt lines */
++#define GICD_TYPER_ES              0x0400    /* security extensions in use */
++
++#define GICD_IIDR                  0x0008
++
++#define GICD_IGROUPR               0x0080    /* 32 bits per INTID word */
++#define GICD_ISENABLER             0x0100
++#define GICD_ICENABLER             0x0180
++#define GICD_ISPENDR               0x0200
++#define GICD_ICPENDR               0x0280
++#define GICD_ISACTIVER             0x0300
++#define GICD_ICACTIVER             0x0380
++#define GICD_IPRIORITYR            0x0400    /* one byte per INTID */
++#define GICD_ICFGR                 0x0c00    /* two bits per INTID, 16 per word */
++#define GICD_IROUTER               0x6000    /* 64 bits per SPI */
++
++/* GICD_ICFGR field values (two bits per interrupt) */
++#define GICD_ICFGR_LEVEL           0x0
++#define GICD_ICFGR_EDGE            0x2       /* bit 2n+1 of the 2-bit field */
++
++/* SPI target: affinity value in bits [39:0], bit 40 selects "any PE" */
++#define GICD_IROUTER_IRM           0x100000000ULL
++
++/* --------------------------------------------------------- Redistributor */
++
++#define GICR_PE_SIZE              0x20000    /* size of each redistributor region */
++
++#define GICR_TYPER                 0x0008
++#define GICR_TYPER_AFFINITY_VALUE_SHIFT 32
++#define GICR_TYPER_LAST            0x0010
++#define GICR_WAKER                 0x0014
++#define GICR_WAKER_PROCESSORSLEEP  0x0002
++#define GICR_WAKER_CHILDRENASLEEP  0x0004
++
++/* SGI/PPI frame inside the redistributor */
++#define GICR_IGROUPR0              0x10080
++#define GICR_ISENABLER0            0x10100
++#define GICR_ICENABLER0            0x10180
++#define GICR_ISPENDR0              0x10200
++#define GICR_ICPENDR0              0x10280
++#define GICR_ISACTIVER0            0x10300
++#define GICR_ICACTIVER0            0x10380
++#define GICR_IPRIORITYR0           0x10400
++#define GICR_ICFGR0                0x10c00    /* PPIs 16..31 */
++#define GICR_ICFGR1                0x10c04    /* SGIs 0..15 */
++
++/* ------------------------------------------------------- CPU interface */
++
++#define ICC_CTLR_EOIMODE           0x2       /* 0: EOI drops priority and deactivates */
++#define ICC_SRE_SRE                0x1       /* system register access enabled */
++#define ICC_PMR_FULL               0xff
++
++#ifndef ASSEMBLER
++
++#include <stdint.h>
++
++/*
++ * The controller is created from the ADT node at GIC_ADT_NODE_PATH (generated
++ * by tools/mkadt.py): reg is four u64 cells (gicd offset, gicd size, gicr
++ * offset, gicr size) relative to the /arm-io ranges parent, plus AAPL,phandle
++ * and #interrupt-cells. XNU names an interrupt controller after the node's
++ * phandle ("IOInterruptController%08X", IODTInterruptControllerName), which
++ * is what a device's interrupt-parent resolves through, so that is the name
++ * the controller registers with.
++ */
++#define GIC_ADT_NODE_PATH          "/arm-io/gic"
++#define GIC_ADT_CONTROLLER_PREFIX  "IOInterruptController"
++
++/*
++ * Interrupt specifier, three cells:
++ *
++ *     interrupts = <INTID TYPE FLAGS>
++ *
++ * INTID is the GIC interrupt number and it comes first on purpose: the XNU
++ * parent class takes the vector number from the first cell of the specifier
++ * (IOInterruptController::registerInterrupt), while the Linux binding would
++ * put the type there. TYPE is GIC_ADT_TYPE_SPI/PPI, FLAGS uses the usual
++ * IRQ_TYPE_* values (only the level/edge distinction reaches the
++ * distributor); priority and target stay controller defaults (0xa0, boot
++ * CPU), exactly as before.
++ */
++#define GIC_ADT_CELLS              3u
++#define GIC_ADT_TYPE_SPI           0u
++#define GIC_ADT_TYPE_PPI           1u
++
++#define GIC_ADT_FLAG_NONE          0x0u
++#define GIC_ADT_FLAG_EDGE_RISING   0x1u
++#define GIC_ADT_FLAG_EDGE_FALLING  0x2u
++#define GIC_ADT_FLAG_EDGE_BOTH     0x3u
++#define GIC_ADT_FLAG_LEVEL_HIGH    0x4u
++#define GIC_ADT_FLAG_LEVEL_LOW     0x8u
++
++#define GIC_SPEC_DEFAULT_PRIORITY  0xa0u
++
++/*
++ * There is no board-facing registration call: a device registers through
++ * IOService::registerInterrupt() and IOInterruptHandler is the handler type.
++ */
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/*
++ * GIC windows mapped by pe_init_fiq(). Zero until the boot CPU has run the
++ * platform expert, which is why the controller is installed later (board
++ * bring-up), not from the early PE code.
++ */
++uint64_t pe_gic_distributor_base(void);
++uint64_t pe_gic_distributor_size(void);
++uint64_t pe_gic_redistributor_base(void);
++uint64_t pe_gic_redistributor_size(void);
++
++/*
++ * Create the one controller for this SoC from its ADT node (falling back to
++ * the windows the platform expert mapped from the same node), bring it up and
++ * register it with the platform expert under the node's phandle name. Returns
++ * 0 on success, 1 when already installed, negative when no GIC window is
++ * available at all.
++ */
++int gic_install(void);
++int gic_installed(void);
++
++/*
++ * Platform dispatch: sleh_irq() read ICC_IAR1_EL1 and hands the INTID here.
++ * GenericInterruptController::dispatch() is the whole top level -- it looks
++ * the vector up, checks the registered state and the soft-disable flag, and
++ * runs the handler. C callers cannot invoke the C++ member directly, so this
++ * is a plain C entry that forwards to the singleton. It never touches
++ * ICC_EOIR1_EL1; the acknowledging layer completes the interrupt. No-op when
++ * no controller is installed.
++ */
++void gic_dispatch(uint32_t intid);
++
++/*
++ * Unregistered SPIs are counted and completed. Masking them is opt-in so a
++ * staged migration can leave the legacy chain in front of the controller;
++ * enable it once every live SPI is registered.
++ */
++void gic_set_stray_policy(int mask);
++
++/*
++ * Log the SPIs that currently have their distributor enable bit set. This is
++ * the migration inventory while the legacy chain still owns the devices; the
++ * call is read-only and returns immediately when no controller is installed.
++ */
++void gic_log_enabled(const char *tag);
++
++/*
++ * Activate post-SMP SPI spreading across online Silver E-cores (cpu0..3) and
++ * re-route already-registered SPIs once secondary CPUs are online. No-op when
++ * disabled by boot-arg sweetgicspread=0 or when no controller is installed.
++ */
++void gic_enable_ecore_spread(void);
++
++/* Log per-CPU SPI dispatch counts for live load-balance verification. */
++void gic_log_cpu_hits(const char *tag);
++
++/*
++ * There is deliberately no driver-facing registration entry here: a device
++ * registers its INTID through IOService::registerInterrupt(), and its ADT
++ * node carries the standard 3-cell specifier. See the header comment on the
++ * controller's resolveInterrupt().
++ */
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* ! ASSEMBLER */
++
++#endif /* ! _PEXPERT_ARM64_GENERIC_INTERRUPT_CONTROLLER_H */
+diff --git a/pexpert/pexpert/arm64/sweet_dev.h b/pexpert/pexpert/arm64/sweet_dev.h
+new file mode 100644
+index 0000000..32df2ae
+--- /dev/null
++++ b/pexpert/pexpert/arm64/sweet_dev.h
+@@ -0,0 +1,273 @@
++#ifndef _PEXPERT_ARM64_SWEET_DEV_H
++#define _PEXPERT_ARM64_SWEET_DEV_H
++
++/*
++ * Per-device hardware constants for the sweet XNU port.
++ *
++ * One block per board, selected by the machine config:
++ *   MH2LM      LG G8X ThinQ (SM8150):   -DARM64_BOARD_CONFIG_MH2LM
++ *   GUACAMOLE  OnePlus 7 Pro (SM8150):  -DARM64_BOARD_CONFIG_GUACAMOLE
++ *   SWEET      Redmi Note 10 Pro (SM7150): default
++ *
++ * tools/devices.py carries the same numbers for the ADT and the shim
++ * (shim/boards/*.h); keep the three in sync. Values marked VERIFY are from
++ * public kernel sources and have not been confirmed on the device's own
++ * live FDT yet - see GUACAMOLE.md for the audit list.
++ *
++ * ARM64_BOARD_CONFIG_SWEET is also the switch for the port's platform code
++ * (its drivers, HFS, pthread and libkern pieces); the GUACAMOLE machine
++ * config therefore defines it as well (makedefs/MakeInc.def). Read it as
++ * "sweet port", not "sweet phone": per-board numbers live here.
++ */
++
++#if defined(ARM64_BOARD_CONFIG_MH2LM)
++
++/* ------------- LG G8X ThinQ (mh2lm, SM8150) ------------- */
++
++#define SWEET_DEV_NAME          "mh2lm"
++
++/* The framebuffer ABL scans out is Mu-Silicium's "Display Reserved" region
++ * (lg-mh2lm PlatformMemoryMapLib: 0x9D200000 + 0x01200000), not the DTB's
++ * splash_region at 0x9C000000. It is not 32 MiB aligned: the early mapping
++ * maps the block at 0x9C000000 and the console starts 0x1200000 into it. */
++#define SWEET_DEV_FB_PA         0x9D200000UL
++#define SWEET_DEV_FB_W          1080
++#define SWEET_DEV_FB_H          2340
++#define SWEET_DEV_FB_STRIDE     (SWEET_DEV_FB_W * 4)
++
++/* Same SoC as guacamole: SPMI arbiter and RPMh/command DB at the same
++ * addresses. Only the keys driver uses SPMI here (read only).
++ * Keys from the LG Windows DSDT (aloha-mh2lm lg-mh2lm/ACPI/DSDT.aml, BTNS on
++ * \_SB.PM01): pin 0 = power (PON KPDPWR), pin 1 = volume down (PON RESIN),
++ * pin 0x85 = volume up (PM8150 GPIO6). The Xiaomi Mi 9 (cepheus, SM8150)
++ * DSDT has the same three pins: this is the SM8150 reference wiring, unlike
++ * guacamole (GPIO6/GPIO7). The driver checks that GPIO6 is an enabled
++ * input before using it and never writes PMIC registers. */
++#define SWEET_DEV_SPMI_CORE_PA  0x0c440000u
++#define SWEET_DEV_SPMI_CHNLS_PA 0x0c600000u
++#define SWEET_DEV_SPMI_OBS_PA   0x0e600000u
++#define SWEET_DEV_SPMI_INTR_PA  0x0e700000u
++#define SWEET_DEV_SPMI_CFG_PA   0x0c40a000u
++#define SWEET_DEV_PON_RT        0x0810u          /* PON RT_STS: bit 0 KPDPWR, bit 1 RESIN */
++#define SWEET_DEV_VOL_GPIO_RT   0xc510u          /* volume up: PM8150 GPIO6 */
++#define SWEET_DEV_VOL_GPIO2_RT  0xc610u          /* unused: volume down is PON RESIN */
++#define SWEET_DEV_VOL_GPIO_SID  0                /* PM8150 */
++#define SWEET_DEV_VOL_DOWN_PON  1
++#define SWEET_DEV_KEYS_VOLUME   1
++
++#define SWEET_DEV_RPMH_RSC_PA   0x18220000u
++#define SWEET_DEV_RPMH_TCS_PA   0x18220d00u
++#define SWEET_DEV_RPMH_TCS_SIZE 0x3000u
++#define SWEET_DEV_RPMH_DICT_PA  0x0c3f000cu
++
++/* Touch remains off: the touch controller, its I2C SE, GPIOs and supply rail
++ * differ from guacamole. USB uses the verified DWC3/QUSB2 register map below;
++ * keep its bring-up behind the sweetusb boot arg until host enumeration is
++ * proven on this board. */
++#define SWEET_DEV_TOUCH         0
++#define SWEET_DEV_TOUCH_SEC     0
++#define SWEET_DEV_TOUCH_TCM     1
++#define SWEET_DEV_TOUCH_VREG_NAME "none"
++#define SWEET_DEV_TOUCH_VREG_MV 0
++#define SWEET_DEV_TOUCH_SE_PA   0x00c80000u
++#define SWEET_DEV_TOUCH_GCC_PA  0x00100000u
++#define SWEET_DEV_TOUCH_NORTH_PA 0x03000000u
++#define SWEET_DEV_TOUCH_GCC_VOTE 0x52014u
++#define SWEET_DEV_TOUCH_RCG     0x1e148u
++
++#define SWEET_DEV_USB           1
++#define SWEET_DEV_MARK_PA       0x0UL   /* USB progress marker; no IMEM marker on mh2lm */
++#define SWEET_DEV_USB_ARM_ON_EVENT 1
++#define SWEET_DEV_USB_VBUS_DEFAULT 0
++#define SWEET_DEV_USB_GCC_PA    0x00100000u
++#define SWEET_DEV_USB_DWC3_PA   0x0a600000u
++#define SWEET_DEV_USB_QUSB2_PA  0x088e2000u
++#define SWEET_DEV_USB_QSCRATCH_PA 0x0a6f8800u
++#define SWEET_DEV_USB_GDSCR     0x0f004u
++#define SWEET_DEV_USB_CBCR_MASTER 0x0f010u
++#define SWEET_DEV_USB_CBCR_SLEEP  0x0f014u
++#define SWEET_DEV_USB_CBCR_UTMI   0x0f018u
++#define SWEET_DEV_USB_CBCR_CFGNOC 0x0f078u
++#define SWEET_DEV_USB_CBCR_AGGRE  0x0f07cu
++#define SWEET_DEV_USB_CBCR_AUX    0x0f050u
++#define SWEET_DEV_USB_CBCR_AUX_NAME "phy-aux"
++#define SWEET_DEV_USB_CBCR_CLKREF 0x8c008u
++
++/* Panel physical size in mm (6.4", 19.5:9). */
++#define SWEET_DEV_PANEL_MM_W    68
++#define SWEET_DEV_PANEL_MM_H    148
++
++#elif defined(ARM64_BOARD_CONFIG_GUACAMOLE)
++
++/* ------------- OnePlus 7 Pro (guacamole, SM8150) ------------- */
++
++#define SWEET_DEV_NAME          "guacamole"
++
++/* ABL continuous-splash framebuffer (reserved-memory). 1440x3120 a8r8g8b8;
++ * on sweet the node is cont_splash_region at 0x9c000000 - the guacamole
++ * base/size must be read from its live DTB before the first boot. */
++#define SWEET_DEV_FB_PA         0x9c000000UL     /* VERIFY */
++#define SWEET_DEV_FB_W          1440
++#define SWEET_DEV_FB_H          3120
++#define SWEET_DEV_FB_STRIDE     (SWEET_DEV_FB_W * 4)
++
++/* SPMI arbiter v5 at 0xc440000 (regs 0xc440000/0xc600000/0xe600000/
++ * 0xe700000/0xc40a000 in the guacamole DTS - same block layout as SM7150).
++ * PMIC SIDs: PM8150 = 0 (PON, keys), PM8150B = 2 (charger), PM8150L = 4,
++ * PM8009 = 0xa. The drivers find APIDs by peripheral ID (PON 0x008,
++ * GPIO 0x4c1), so they pick the right SID themselves. */
++#define SWEET_DEV_SPMI_CORE_PA  0x0c440000u
++#define SWEET_DEV_SPMI_CHNLS_PA 0x0c600000u
++#define SWEET_DEV_SPMI_OBS_PA   0x0e600000u
++#define SWEET_DEV_SPMI_INTR_PA  0x0e700000u
++#define SWEET_DEV_SPMI_CFG_PA   0x0c40a000u
++#define SWEET_DEV_PON_RT        0x0810u          /* PON RT_STS (PON base 0x800 + 0x10) */
++#define SWEET_DEV_VOL_GPIO_RT   0xc110u          /* sweet: PM6150L GPIO2 */
++
++/* Keys: guacamole uses PM8150 (SID 0) GPIO6 = volume up and GPIO7 = volume
++ * down, both active low, instead of sweet's PM6150L GPIO2 + PON RESIN.
++ * A PMIC GPIO pin has its own 0x100-byte SPMI page: GPIO6 RT_STS = 0xc510
++ * (arbiter PPID (SID << 8) | (addr >> 8) = 0x00c5), GPIO7 = 0xc610 (0x00c6);
++ * both are read at pin offset 0x10, bit 0. The ABL configures them as inputs
++ * with pull-up for its own key menu and that survives fastboot boot.
++ * Power is PON bit 0 as on sweet. */
++#define SWEET_DEV_KEYS_VOLUME   1
++#define SWEET_DEV_VOL_GPIO_RT   0xc510u         /* volume up: PM8150 GPIO6 */
++#define SWEET_DEV_VOL_GPIO2_RT  0xc610u         /* volume down: PM8150 GPIO7 */
++#define SWEET_DEV_VOL_GPIO_SID  0               /* PM8150 */
++#define SWEET_DEV_VOL_DOWN_PON  0               /* volume-down is a GPIO here */
++
++/* RPMh: apps RSC / DRV-2 at 0x18220000, TCS command registers at
++ * 0x18220d00 (offset 0xd00; ACTIVE 2 / SLEEP 3 / WAKE 3), command DB at
++ * 0xc3f0000c (live FDT "qcom,cmd-db@c3f000c" - same as sweet). */
++#define SWEET_DEV_RPMH_RSC_PA   0x18220000u
++#define SWEET_DEV_RPMH_TCS_PA   0x18220d00u
++#define SWEET_DEV_RPMH_TCS_SIZE 0x3000u
++/* Live tree qcom,cmd-db@c3f000c reg=<0xc3f000c 0x8>: the 8-byte locator
++ * holds {command-db physical address, size}. */
++#define SWEET_DEV_RPMH_DICT_PA  0x0c3f000cu
++
++/* Touch: Samsung S6SY761 @0x48 on qupv3 SE17 I2C (i2c@0xc80000, SPI 373),
++ * IRQ tlmm 122, reset tlmm 54, 1.8 V I/O switch tlmm 119, vdd pm8150_l17
++ * (RPMh resource "ldoa17", 3.008 V). Driver: bsd/dev/sweet_touch_sec.c. */
++#define SWEET_DEV_TOUCH         0
++#define SWEET_DEV_TOUCH_SEC     1
++#define SWEET_DEV_TOUCH_VREG_NAME "ldoa17"
++#define SWEET_DEV_TOUCH_VREG_MV 3008
++/* Reset-surviving scratch for the USB gadget progress marker (DRAM, above
++ * the kernel image/ADT/boot_args; the shim reads the same word). */
++#define SWEET_DEV_MARK_PA       0x198000000UL
++/* SM8150's DWC3 wedges (bus hang -> watchdog -> EDL) if STARTTRANSFER is
++ * issued before the host has reset the bus, so arm ep0 on USB reset /
++ * XferNotReady instead of at bring-up. */
++#define SWEET_DEV_USB_ARM_ON_EVENT 1
++/* QSCRATCH VBUS override: 0 none, 1 HS wrapper write, 2 HS+SS wrapper writes,
++ * 3 PHY-side override (femto v2 COMMON1/CTRL1). The wrapper at 0xa6f8800 is
++ * readable but any write to it wedges the bus in this state, and the SS PHY
++ * is the USB3/DP combo ABL drives for the display, so guacamole uses the
++ * PHY-side override. */
++#define SWEET_DEV_USB_VBUS_DEFAULT 3
++#define SWEET_DEV_TOUCH_SE_PA   0x00c80000u
++#define SWEET_DEV_TOUCH_GCC_PA  0x00100000u
++#define SWEET_DEV_TOUCH_NORTH_PA 0x03000000u     /* live tree pinctrl@03000000 */
++#define SWEET_DEV_TOUCH_GCC_VOTE 0x52014u        /* qupv3 wrap2 CBCR (branch vote) */
++#define SWEET_DEV_TOUCH_RCG     0x1e148u         /* qupv3 wrap2 s0 clk src (cmd_rcgr) */
++
++/* USB: usb0 = ssusb@a600000 (dwc3@a600000, 0xcd00) + hsphy@88e2000 (HS,
++ * 0x110) + ssphy@88e8000 (QMP USB3/DP, 0x3000, vdd pm8150_l18) +
++ * eud@88e0000; QSCRATCH = core + 0xf8800 = 0xa6f8800 (confirmed from
++ * dwc3-msm.c); extcon is the PM8150B PD PHY (SID 2). The GCC clock
++ * registers come from mainline gcc-sm8150.c (GDSCR 0xf004; CBCRs
++ * 0xf010/0xf014/0xf018, cfg-noc 0xf078, aggre 0xf07c, phy aux 0xf050,
++ * clkref 0x8c008). No ahb2phy clock on this SoC. */
++#define SWEET_DEV_USB           1
++#define SWEET_DEV_USB_GCC_PA    0x00100000u
++#define SWEET_DEV_USB_DWC3_PA   0x0a600000u
++#define SWEET_DEV_USB_QUSB2_PA  0x088e2000u
++#define SWEET_DEV_USB_QSCRATCH_PA 0x0a6f8800u
++#define SWEET_DEV_USB_GDSCR     0x0f004u
++#define SWEET_DEV_USB_CBCR_MASTER 0x0f010u
++#define SWEET_DEV_USB_CBCR_SLEEP  0x0f014u
++#define SWEET_DEV_USB_CBCR_UTMI   0x0f018u
++#define SWEET_DEV_USB_CBCR_CFGNOC 0x0f078u
++#define SWEET_DEV_USB_CBCR_AGGRE  0x0f07cu
++#define SWEET_DEV_USB_CBCR_AUX    0x0f050u	/* USB3 PHY aux */
++#define SWEET_DEV_USB_CBCR_AUX_NAME "phy-aux"
++#define SWEET_DEV_USB_CBCR_CLKREF 0x8c008u
++
++/* Panel physical size in mm (digitizer reporting). */
++#define SWEET_DEV_PANEL_MM_W    76
++#define SWEET_DEV_PANEL_MM_H    163
++
++#else /* !ARM64_BOARD_CONFIG_GUACAMOLE -> sweet */
++
++/* ------------- Redmi Note 10 Pro (sweet, SM7150) ------------- */
++
++#define SWEET_DEV_NAME          "sweet"
++
++/* reserved-memory cont_splash_region that ABL leaves lit. */
++#define SWEET_DEV_FB_PA         0x9c000000UL
++#define SWEET_DEV_FB_W          1080
++#define SWEET_DEV_FB_H          2400
++#define SWEET_DEV_FB_STRIDE     (SWEET_DEV_FB_W * 4)
++
++#define SWEET_DEV_SPMI_CORE_PA  0x0c440000u
++#define SWEET_DEV_SPMI_CHNLS_PA 0x0c600000u
++#define SWEET_DEV_SPMI_OBS_PA   0x0e600000u
++#define SWEET_DEV_SPMI_INTR_PA  0x0e700000u
++#define SWEET_DEV_SPMI_CFG_PA   0x0c40a000u
++#define SWEET_DEV_PON_RT        0x0810u
++#define SWEET_DEV_VOL_GPIO_RT   0xc110u
++
++#define SWEET_DEV_RPMH_RSC_PA   0x18220000u
++#define SWEET_DEV_RPMH_TCS_PA   0x18220d00u
++#define SWEET_DEV_RPMH_TCS_SIZE 0x3000u
++#define SWEET_DEV_RPMH_DICT_PA  0x0c3f000cu
++
++#define SWEET_DEV_TOUCH_SE_PA   0x00a84000u
++#define SWEET_DEV_TOUCH_GCC_PA  0x00100000u
++#define SWEET_DEV_TOUCH_NORTH_PA 0x03900000u
++#define SWEET_DEV_TOUCH_GCC_VOTE 0x5200cu
++#define SWEET_DEV_TOUCH_RCG     0x18148u
++
++#define SWEET_DEV_USB           1
++#define SWEET_DEV_USB_GCC_PA    0x00100000u
++#define SWEET_DEV_USB_DWC3_PA   0x0a600000u
++#define SWEET_DEV_USB_QUSB2_PA  0x088e2000u
++#define SWEET_DEV_USB_QSCRATCH_PA 0x0a6f8800u
++#define SWEET_DEV_USB_GDSCR     0x0f004u
++#define SWEET_DEV_USB_CBCR_MASTER 0x0f010u
++#define SWEET_DEV_USB_CBCR_SLEEP  0x0f014u
++#define SWEET_DEV_USB_CBCR_UTMI   0x0f018u
++#define SWEET_DEV_USB_CBCR_CFGNOC 0x0502cu
++#define SWEET_DEV_USB_CBCR_AGGRE  0x8201cu
++#define SWEET_DEV_USB_CBCR_AUX    0x6a004u	/* ahb2phy */
++#define SWEET_DEV_USB_CBCR_AUX_NAME "ahb2phy"
++#define SWEET_DEV_USB_CBCR_CLKREF 0x8c010u
++
++#define SWEET_DEV_TOUCH         1
++#define SWEET_DEV_TOUCH_SEC     0
++#define SWEET_DEV_TOUCH_VREG_NAME "ldoc11"
++#define SWEET_DEV_TOUCH_VREG_MV 3200
++#define SWEET_DEV_MARK_PA       0x118000000UL
++#define SWEET_DEV_USB_ARM_ON_EVENT 0
++#define SWEET_DEV_USB_VBUS_DEFAULT 2
++#define SWEET_DEV_KEYS_VOLUME   1   /* GPIO2 volume-up + PON RESIN volume-down */
++#define SWEET_DEV_VOL_GPIO_SID  4   /* PM6150L */
++#define SWEET_DEV_VOL_DOWN_PON  1   /* volume-down is PON RESIN */
++
++/* Panel physical size in mm (digitizer reporting). */
++#define SWEET_DEV_PANEL_MM_W    68
++#define SWEET_DEV_PANEL_MM_H    151
++
++#endif /* ARM64_BOARD_CONFIG_MH2LM / GUACAMOLE */
++
++/*
++ * The early framebuffer mapping (start.s V=P, arm_vm_init.c kernel alias) is
++ * one 32 MiB L2 block (16 KiB granule); block descriptors need an aligned
++ * output address, so map the block that holds SWEET_DEV_FB_PA.
++ */
++#define SWEET_DEV_FB_BLOCK      0x2000000UL
++#define SWEET_DEV_FB_MAP_PA     (SWEET_DEV_FB_PA & ~(SWEET_DEV_FB_BLOCK - 1))
++
++#endif /* !_PEXPERT_ARM64_SWEET_DEV_H */
+diff --git a/pexpert/pexpert/arm64/tlmm_gpio.h b/pexpert/pexpert/arm64/tlmm_gpio.h
+new file mode 100644
+index 0000000..bbb1063
+--- /dev/null
++++ b/pexpert/pexpert/arm64/tlmm_gpio.h
+@@ -0,0 +1,260 @@
++/*
++ * SM8150 TLMM pin controller: register layout, tile map and the C API that
++ * BSD/pexpert code uses to reach a pad.
++ *
++ * TLMM (Top Level Mode Manager) owns the 175 pads of SM8150 through four
++ * 1 MiB windows. A pad occupies one 4 KiB slot inside its tile and the slot
++ * index is the *global* pin number, not an index within the tile:
++ *
++ *     tile_base[tile] + 0x1000 * pin + { 0x0 CFG, 0x4 IO, 0x8 INTR_CFG, 0xc INTR_STATUS }
++ *
++ * GPIO122 (touch ATTN) is SOUTH + 0x7a000, which is exactly what Linux
++ * pinctrl-sm8150.c computes with .ctl_reg = base + REG_SIZE * id.
++ *
++ * CFG fields are the PINGROUP() values of pinctrl-sm8150.c: pull at bit 0
++ * (2 bits), mux function at bit 2 (3 bits), drive strength at bit 6 (3 bits),
++ * output enable at bit 9. Bits 11/12 (EGPIO present/enable) belong to the
++ * embedded-GPIO block and are deliberately preserved.
++ *
++ * TLMMGPIOController (iokit/Kernel/arm/TLMMGPIOController.cpp) is the only
++ * mapper of these registers. A driver either takes an exclusive AGPIO handle
++ * from acquirePin() (the handle caches the register pointers and never
++ * searches again) or uses the plain-mode C API below.
++ *
++ * The rule between the two paths is exclusive write, shared read: while an
++ * AGPIO owns a pad, acquirePin() returns NULL and every plain-mode writer
++ * returns TLMM_GPIO_EBUSY, but gpio_get_value()/gpio_get_config() keep
++ * working so a monitor can verify what the owner programmed.
++ *
++ * A pad the island drives (EGPIO enable in CFG, or listed in the node's
++ * sweet,read-only-pins) is read-only for this processor: acquirePin() refuses
++ * it and every plain-mode writer returns TLMM_GPIO_EOPNOTSUPP, while the
++ * readers keep reporting its state.
++ */
++
++#ifndef _PEXPERT_ARM64_TLMM_GPIO_H
++#define _PEXPERT_ARM64_TLMM_GPIO_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#include <stdint.h>
++
++/* ------------------------------------------------------------- geometry */
++
++/* SM8150 exposes 175 pads; the driver's table is rounded up so a bad pin is
++ * rejected by an explicit bound check instead of a table index. */
++#define TLMM_PINS_SM8150            175u
++#define TLMM_PIN_MAX                200u
++
++#define TLMM_TILE_COUNT             4u
++#define TLMM_TILE_SIZE              0x100000u
++#define TLMM_PIN_STRIDE             0x1000u
++
++/* Tile order of the ADT 'reg' list and of the driver's window table. */
++#define TLMM_TILE_WEST              0u
++#define TLMM_TILE_EAST              1u
++#define TLMM_TILE_NORTH             2u
++#define TLMM_TILE_SOUTH             3u
++
++/* Tile offsets from the TLMM base (0x03000000 on SM8150). */
++#define TLMM_TILE_WEST_OFFSET       0x00100000u
++#define TLMM_TILE_EAST_OFFSET       0x00500000u
++#define TLMM_TILE_NORTH_OFFSET      0x00900000u
++#define TLMM_TILE_SOUTH_OFFSET      0x00d00000u
++
++/* Per-pad registers, relative to the pad's own base. */
++#define TLMM_GPIO_CFG               0x0u
++#define TLMM_GPIO_IO                0x4u
++#define TLMM_GPIO_INTR_CFG          0x8u
++#define TLMM_GPIO_INTR_STATUS       0xcu
++
++/* ------------------------------------------------------------ CFG fields */
++
++/* Bits 0..9 are the pin configuration; the driver rewrites exactly these. */
++#define TLMM_GPIO_CFG_MASK          0x3ffu
++
++#define TLMM_GPIO_PULL_SHIFT        0u
++#define TLMM_GPIO_PULL_MASK         0x3u
++#define TLMM_GPIO_PULL_NONE         0u
++#define TLMM_GPIO_PULL_DOWN         1u
++#define TLMM_GPIO_PULL_KEEPER       2u
++#define TLMM_GPIO_PULL_UP           3u
++
++#define TLMM_GPIO_MUX_SHIFT         2u
++#define TLMM_GPIO_MUX_MASK          0x7u
++#define TLMM_GPIO_MUX_GPIO          0u
++
++#define TLMM_GPIO_DRIVE_SHIFT       6u
++#define TLMM_GPIO_DRIVE_MASK        0x7u
++#define TLMM_GPIO_DRIVE_2MA         0u
++#define TLMM_GPIO_DRIVE_4MA         1u
++#define TLMM_GPIO_DRIVE_6MA         2u
++#define TLMM_GPIO_DRIVE_8MA         3u
++#define TLMM_GPIO_DRIVE_10MA        4u
++#define TLMM_GPIO_DRIVE_12MA        5u
++#define TLMM_GPIO_DRIVE_14MA        6u
++#define TLMM_GPIO_DRIVE_16MA        7u
++
++#define TLMM_GPIO_OE                0x200u
++
++/*
++ * Bits 11/12 belong to the embedded-GPIO (EGPIO) block, which is driven by the
++ * always-on island rather than by the application processor. ENABLE being set
++ * means the pad is steered by that island: the application processor can read
++ * it but must not program it. The controller therefore treats such a pad as
++ * read-only (no AGPIO is handed out and every plain-mode write is refused).
++ */
++#define TLMM_GPIO_EGPIO_PRESENT     0x800u
++#define TLMM_GPIO_EGPIO_ENABLE      0x1000u
++
++/* ------------------------------------------------------------- IO fields */
++
++#define TLMM_GPIO_IN                0x1u     /* pad level, read-only */
++#define TLMM_GPIO_OUT               0x2u     /* output latch */
++
++/* ---------------------------------------------------------- interrupt fields */
++
++/*
++ * One GIC line (SPI 208, INTID 240) aggregates every pad. While a client owns
++ * that line directly nothing else can use a pad interrupt, and masking the
++ * line for one pad masks all of them. The controller therefore takes the
++ * summary line, demultiplexes it against each registered pad's INTR_STATUS and
++ * masks it only for a short dispatch. Deferred clients mask their own pad
++ * ENABLE through AGPIO::maskInterrupt(), leaving other armed pads live after
++ * dispatch; AGPIO::resumeInterrupt() acks the owned latch and re-arms it.
++ *
++ * Routing, trigger, enable and status stores all go through the pad handle or
++ * its controller. Trigger preparation stays at the client's arm-time call;
++ * registration does not move that work into display bring-up.
++ */
++#define TLMM_INTR_ENABLE            0x1u
++#define TLMM_INTR_POLARITY          0x2u
++#define TLMM_INTR_DETECT_SHIFT      2u
++#define TLMM_INTR_DETECT_MASK       0x3u
++#define TLMM_INTR_RAW_STATUS        0x10u
++#define TLMM_INTR_TARGET_SHIFT      5u
++#define TLMM_INTR_TARGET_MASK       0x7u
++#define TLMM_INTR_TARGET_KPSS       3u
++#define TLMM_INTR_STATUS_RAW        0x1u
++#define TLMM_SUMMARY_INTID          240u
++#define TLMM_INTR_ROUTE_TARGET      0x60u    /* target=KPSS, bits 6:5 */
++#define TLMM_INTR_ROUTE_RAW         0x10u    /* raw status into INTR_STATUS */
++#define TLMM_INTR_ROUTE_MASK        (0xe0u | TLMM_INTR_ROUTE_RAW)  /* target[7:5] + raw */
++
++/* ------------------------------------------------------------ ADT binding */
++
++#define TLMM_ADT_NODE_PATH          "/arm-io/tlmm"
++#define TLMM_ADT_COMPATIBLE         "qcom,tlmm-sm8150"
++#define TLMM_ADT_GPIO_CELLS         2u
++#define TLMM_ADT_PIN_COUNT_PROP     "qcom,pin-count"
++/*
++ * Optional u32 array on the tlmm node: pads the island owns but has not
++ * enabled yet. They are read-only from the first access, even before the
++ * EGPIO enable bit appears in CFG. Entries add to that live bit; they never
++ * override it.
++ *
++ * No such data is available today, so the derive script does not emit it and
++ * the live EGPIO bit is the only source in practice. The parse stays because
++ * the list is the natural place for a soft block later: a pad we must not
++ * drive for any reason can be listed here without inventing a second
++ * mechanism.
++ */
++#define TLMM_ADT_READ_ONLY_PROP     "sweet,read-only-pins"
++
++/* ------------------------------------------------------- C API (plain mode) */
++
++/* --------------------------------------------------- C API (pad interrupts) */
++
++/*
++ * Pad interrupts share one GIC line, so only one component can own it. This
++ * API is that owner: the caller does not see INTID 240, does not program GIC
++ * registers and does not mask a line it does not own.
++ *
++ * The line is claimed lazily on the first request and stays masked until the
++ * client resumes, which matches the probe/arm sequence of a level-low pad.
++ * A handler runs in interrupt context: no allocation, no sleeping and no
++ * MMIO outside the controller's own registers.
++ *
++ * The first registration claims the line; a boot that never asks for a pad
++ * interrupt leaves the GIC untouched. TLMM_GPIO_ENODEV means there is no
++ * controller, TLMM_GPIO_EOPNOTSUPP a refused pad; either way the caller keeps
++ * its own legacy path.
++ */
++#define TLMM_IRQ_LEVEL_HIGH         0u
++#define TLMM_IRQ_LEVEL_LOW          1u
++#define TLMM_IRQ_EDGE_RISING        2u
++#define TLMM_IRQ_EDGE_FALLING       3u
++#define TLMM_IRQ_EDGE_BOTH          4u
++
++typedef void (*tlmm_gpio_irq_handler)(unsigned int pin, void *refcon);
++
++/*
++ * There is no pin-number entry point on purpose. A pad interrupt lives in the
++ * pad's INTR_CFG/INTR_STATUS and its enable bit, so it is claimed through the
++ * AGPIO that owns the pad (TLMMGPIOController.h: setInterrupt(), maskInterrupt(),
++ * resumeInterrupt(), ackInterrupt(), disableInterrupt()). That makes "an
++ * interrupt needs the pad" a type-level rule instead of a convention, and it
++ * leaves exactly one writer for each register: the handle for the pad, the
++ * controller for the shared summary SPI.
++ */
++
++/* 0 on success, otherwise -errno. */
++#define TLMM_GPIO_OK                0
++#define TLMM_GPIO_EIO               (-5)
++#define TLMM_GPIO_EBUSY             (-16)
++#define TLMM_GPIO_ENODEV            (-19)
++#define TLMM_GPIO_EINVAL            (-22)
++#define TLMM_GPIO_EOPNOTSUPP        (-95)
++#define TLMM_GPIO_ENOSPC            (-28)   /* no pad slot, or no summary line */
++
++struct tlmm_pin_config {
++	uint32_t func;          /* decoded CFG field set */
++	uint32_t pull;
++	uint32_t drive;
++	int      output;        /* CFG bit 9 (output enable) */
++	int      high;          /* IO bit 1 (output latch) */
++	/*
++	 * Raw registers. An exclusive owner still needs them: preserved bits
++	 * (EGPIO present/enable) and full-register readbacks are exactly what a
++	 * write-then-verify driver compares, and INTR_CFG is how it checks that
++	 * nobody enabled a pin interrupt behind its back.
++	 */
++	uint32_t cfg;
++	uint32_t io;
++	uint32_t intr_cfg;
++};
++
++/*
++ * Plain-mode access for C callers that cannot hold an OSObject. Every call is
++ * a pin->tile lookup and a register access under the controller's state lock.
++ * Writers check that no exclusive AGPIO owns the pad first (TLMM_GPIO_EBUSY
++ * when one does); gpio_get_value()/gpio_get_config() do not, because reading
++ * an owned pad is how a monitor cross-checks it. None of these are safe from
++ * interrupt context: the state lock may sleep.
++ *
++ * When no controller has started (no ADT node, or the driver failed to map
++ * its windows) every call returns TLMM_GPIO_ENODEV; callers keep their own
++ * fallback, as the touch worker does today.
++ */
++int tlmm_gpio_available(void);
++/* 1 when the island drives the pad (declared in the ADT or EGPIO-enabled in
++ * CFG): it can be read, but no handle and no write are available. 0 for a pad
++ * this processor may control, and also when no controller has started. */
++int gpio_is_read_only(unsigned int pin);
++int gpio_set_value(unsigned int pin, int high);
++int gpio_get_value(unsigned int pin, int *high);
++int gpio_set_direction(unsigned int pin, int output);
++int gpio_set_mux(unsigned int pin, unsigned int func);
++int gpio_set_pull(unsigned int pin, unsigned int pull);
++int gpio_set_drive(unsigned int pin, unsigned int drive);
++int gpio_set_config(unsigned int pin, unsigned int func, unsigned int pull,
++    unsigned int drive, int output, int high);
++int gpio_get_config(unsigned int pin, struct tlmm_pin_config *config);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* ! _PEXPERT_ARM64_TLMM_GPIO_H */

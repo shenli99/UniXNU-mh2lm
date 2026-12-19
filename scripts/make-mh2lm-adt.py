@@ -15,7 +15,7 @@ from pathlib import Path
 def main():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--output", required=True)
-    parser.add_argument("--dram-size", default="0xc0000000")
+    parser.add_argument("--dram-size", default="0x130000000")
     parser.add_argument("--owned-memory-size", type=lambda value: int(value, 0))
     known, _unknown = parser.parse_known_args()
     tool = Path(__file__).resolve().parent / "mkadt.py"

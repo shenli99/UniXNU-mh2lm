@@ -1,0 +1,22 @@
+# Local overrides and generated build artifacts
+/local.toml
+/build/
+/out/
+
+# Proprietary firmware & Apple IPSW/ADT inputs — NEVER commit
+/.cache/
+scripts/base-d22ap.adt
+*.ipsw
+*.im4p
+*.dmg
+*.img
+*.bin
+*.dtb
+*.adt
+*.macho
+kernel.development.*
+
+# Python & OS clutter
+__pycache__/
+*.pyc
+.DS_Store

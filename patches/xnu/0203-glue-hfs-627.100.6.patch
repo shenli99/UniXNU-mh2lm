@@ -1,0 +1,304 @@
+Subject: [PATCH] L2: Monolithic HFS+ glue & rename/CONFIG_PROTECT guards for Apple hfs-627.100.6
+
+Layer: 2 (External OSS Glue — HFS+)
+Depends on: scripts/stage-oss-sources.py (apple-oss-distributions/hfs @ 31d5ec23)
+License: APSL-2.0
+
+Adapts staged upstream Apple hfs-627.100.6 (hfs_iokit.h CONFIG_PROTECT
+guard, hfs_catalog.c / hfs_vfsutils.c fixes) and adds the 2 monolithic
+compatibility glue files (sweet_hfs_compat.h, sweet_hfs_iokit.c) to mount
+the writable HFS+ iOS 16.7.16 root volume on userdata. Upstream HFS
+sources are fetched via feeds.toml and are NOT copied here.
+
+Files (5):
+ bsd/sweet_hfs/core/hfs_catalog.c  |  28 +++++++-
+ bsd/sweet_hfs/core/hfs_iokit.h    |   4 ++
+ bsd/sweet_hfs/core/hfs_vfsutils.c |  12 ++++
+ bsd/sweet_hfs/sweet_hfs_compat.h  |  26 ++++++++
+ bsd/sweet_hfs/sweet_hfs_iokit.c   | 132 ++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 199 insertions(+), 3 deletions(-)
+---
+diff --git a/bsd/sweet_hfs/core/hfs_catalog.c b/bsd/sweet_hfs/core/hfs_catalog.c
+index 98fcb51..fedfc15 100644
+--- a/bsd/sweet_hfs/core/hfs_catalog.c
++++ b/bsd/sweet_hfs/core/hfs_catalog.c
+@@ -757,6 +757,22 @@ falsematch:
+ }
+ 
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * SWEET: hard links made by Linux tools lack kHFSHasLinkChainBit and every
++ * lookup of them repairs (in memory) and reports it again; the console
++ * output slows boot down. Report the first few only.
++ */
++static int
++sweet_hfs_link_note(void)
++{
++	static volatile SInt32 notes;
++	return OSIncrementAtomic(&notes) < 8;
++}
++#else
++#define sweet_hfs_link_note() 1
++#endif
++
+ /*
+  * cat_lookupbykey - lookup a catalog node using a cnode key
+  */
+@@ -865,7 +881,9 @@ cat_lookupbykey(struct hfsmount *hfsmp, CatalogKey *keyp, int flags, u_int32_t h
+ 		if (ilink) {
+ 			/* This is a hard link and the link count bit was not set */
+ 			if (!(attrp->ca_recflags & kHFSHasLinkChainMask)) {
+-				printf ("hfs: set hardlink bit on vol=%s cnid=%u inoid=%u\n", hfsmp->vcbVN, cnid, ilink);
++				if (sweet_hfs_link_note()) {
++					printf ("hfs: set hardlink bit on vol=%s cnid=%u inoid=%u\n", hfsmp->vcbVN, cnid, ilink);
++				}
+ 				attrp->ca_recflags |= kHFSHasLinkChainMask;
+ 			}
+ 		} else {
+@@ -877,12 +895,16 @@ cat_lookupbykey(struct hfsmount *hfsmp, CatalogKey *keyp, int flags, u_int32_t h
+ 				(parentid != hfsmp->hfs_private_desc[DIR_HARDLINKS].cd_cnid)) {
+ 				/* This is not a hard link or inode and the link count bit was set */
+ 				if (attrp->ca_recflags & kHFSHasLinkChainMask) {
+-					printf ("hfs: clear hardlink bit on vol=%s cnid=%u\n", hfsmp->vcbVN, cnid);
++					if (sweet_hfs_link_note()) {
++						printf ("hfs: clear hardlink bit on vol=%s cnid=%u\n", hfsmp->vcbVN, cnid);
++					}
+ 					attrp->ca_recflags &= ~kHFSHasLinkChainMask;
+ 				}
+ 				/* This is a regular file and the link count was more than 1 */
+ 				if (S_ISREG(attrp->ca_mode) && (attrp->ca_linkcount > 1)) {
+-					printf ("hfs: set linkcount=1 on vol=%s cnid=%u old=%u\n", hfsmp->vcbVN, cnid, attrp->ca_linkcount);
++					if (sweet_hfs_link_note()) {
++						printf ("hfs: set linkcount=1 on vol=%s cnid=%u old=%u\n", hfsmp->vcbVN, cnid, attrp->ca_linkcount);
++					}
+ 					attrp->ca_linkcount = 1;
+ 				}
+ 			}
+diff --git a/bsd/sweet_hfs/core/hfs_iokit.h b/bsd/sweet_hfs/core/hfs_iokit.h
+index d31a062..f31575f 100644
+--- a/bsd/sweet_hfs/core/hfs_iokit.h
++++ b/bsd/sweet_hfs/core/hfs_iokit.h
+@@ -30,7 +30,9 @@
+ #define hfs_iokit_h
+ 
+ #include <sys/cdefs.h>
++#if CONFIG_PROTECT
+ #include <AppleKeyStore/AppleKeyStoreFSServices.h>
++#endif
+ 
+ __BEGIN_DECLS
+ 
+@@ -42,6 +44,7 @@ void hfs_iterate_media_with_content(const char *content_uuid_cstring,
+ 									void *arg);
+ kern_return_t hfs_get_platform_serial_number(char *serial_number_str,
+ 											 uint32_t len);
++#if CONFIG_PROTECT
+ int hfs_unwrap_key(aks_cred_t access, const aks_wrapped_key_t wrapped_key_in,
+ 				   aks_raw_key_t key_out);
+ int hfs_rewrap_key(aks_cred_t access, cp_key_class_t dp_class,
+@@ -51,6 +54,7 @@ int hfs_new_key(aks_cred_t access, cp_key_class_t dp_class,
+ 				aks_raw_key_t key_out, aks_wrapped_key_t wrapped_key_out);
+ int hfs_backup_key(aks_cred_t access, const aks_wrapped_key_t wrapped_key_in,
+ 				   aks_wrapped_key_t wrapped_key_out);
++#endif
+ 
+ __END_DECLS
+ 
+diff --git a/bsd/sweet_hfs/core/hfs_vfsutils.c b/bsd/sweet_hfs/core/hfs_vfsutils.c
+index 5734b67..5cd3dd1 100644
+--- a/bsd/sweet_hfs/core/hfs_vfsutils.c
++++ b/bsd/sweet_hfs/core/hfs_vfsutils.c
+@@ -202,10 +202,22 @@ OSErr hfs_MountHFSPlusVolume(struct hfsmount *hfsmp, HFSPlusVolumeHeader *vhp,
+ 	/* don't mount a writable volume if its dirty, it must be cleaned by fsck_hfs */
+ 	if ((hfsmp->hfs_flags & HFS_READ_ONLY) == 0 && hfsmp->jnl == NULL &&
+ 	    (SWAP_BE32(vhp->attributes) & kHFSVolumeUnmountedMask) == 0) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		/*
++		 * SWEET never unmounts its root (no clean shutdown yet), and
++		 * there is no fsck_hfs before the root mount: take it anyway.
++		 */
++		if (vfs_flags(hfsmp->hfs_mp) & MNT_ROOTFS) {
++			printf("hfs_mounthfsplus: SWEET: mounting dirty non-journaled root read-write\n");
++		} else {
++#endif
+ 		if (HFS_MOUNT_DEBUG) {
+ 			printf("hfs_mounthfsplus: cannot mount dirty non-journaled volumes\n");
+ 		}
+ 		return (EINVAL);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		}
++#endif
+ 	}
+ 
+ 	/* Make sure we can live with the physical block size. */
+diff --git a/bsd/sweet_hfs/sweet_hfs_compat.h b/bsd/sweet_hfs/sweet_hfs_compat.h
+new file mode 100644
+index 0000000..df55151
+--- /dev/null
++++ b/bsd/sweet_hfs/sweet_hfs_compat.h
+@@ -0,0 +1,26 @@
++/*
++ * Compile Apple's HFS kext sources inside SWEET the way the kext is built:
++ * with the kext (KPI) view of the kernel headers, and with only HFS's own
++ * kext-config.h deciding features. The kernel's -DCONFIG_* options are not
++ * visible to a kext build, so the ones HFS tests are cleared first. SWEET
++ * has no AppleKeyStore, so content protection stays off.
++ */
++#ifndef SWEET_HFS_COMPAT_H
++#define SWEET_HFS_COMPAT_H
++#undef BSD_KERNEL_PRIVATE
++#undef XNU_KERNEL_PRIVATE
++#undef CONFIG_PROTECT
++#undef CONFIG_SEARCHFS
++#undef CONFIG_HFS_DIRLINK
++#undef CONFIG_SECLUDED_RENAME
++#undef CONFIG_MACF
++#undef CONFIG_HFS_RBTREE
++#undef QUOTA
++#undef NAMEDSTREAMS
++#undef FIFO
++#undef HFS_COMPRESSION
++#include "core/kext-config.h"
++
++/* Built in, not a loadable kext (see sweet_hfs_iokit.c). */
++#define OSKextGetCurrentLoadTag sweet_hfs_current_load_tag
++#endif
+diff --git a/bsd/sweet_hfs/sweet_hfs_iokit.c b/bsd/sweet_hfs/sweet_hfs_iokit.c
+new file mode 100644
+index 0000000..9d7f2e1
+--- /dev/null
++++ b/bsd/sweet_hfs/sweet_hfs_iokit.c
+@@ -0,0 +1,132 @@
++/*
++ * Built-in replacement for HFS's IOKit glue (core/hfs_iokit.cpp and
++ * hfs_encodings/hfs_encodings_kext.cpp) on SWEET.
++ *
++ * On Apple platforms HFS is a kext: IOKit matches its IOService on
++ * IOResources and start() registers the filesystem. SWEET links HFS into
++ * the kernel instead, so bsd_init calls sweet_hfs_register() right after
++ * vfsinit(), before the root filesystem is mounted. The registration is the
++ * kext's start() sequence.
++ *
++ * The helpers that query IOKit storage keep their answers for SWEET, which
++ * has no IOStorageFamily and therefore no IOMedia objects: nothing is
++ * ejectable and no media carries an external journal. The platform expert
++ * publishes no serial number. Content protection (AppleKeyStore) is not
++ * built (sweet_hfs_compat.h).
++ */
++#include <libkern/OSKextLib.h>
++#include <pexpert/pexpert.h>
++#include <sys/sysctl.h>
++
++#include "hfs.h"
++#include "hfs_cnode.h"
++#include "hfs_dbg.h"
++#include "hfs_iokit.h"
++#include "hfs_encodings/hfs_encodings_internal.h"
++
++#ifndef panic_on_assert
++bool panic_on_assert;
++#endif
++
++#if DEBUG
++bool hfs_corruption_panics = true;
++#endif
++
++extern struct vnodeopv_desc hfs_vnodeop_opv_desc;
++extern struct vnodeopv_desc hfs_specop_opv_desc;
++extern struct vnodeopv_desc hfs_fifoop_opv_desc;
++extern struct vfsops hfs_vfsops;
++
++void sweet_hfs_register(void);
++
++static vfstable_t sweet_hfs_vfs_handle;
++
++void
++sweet_hfs_register(void)
++{
++#ifndef panic_on_assert
++	panic_on_assert = PE_i_can_has_kernel_configuration() & kPEICanHasAssertions;
++#endif
++
++#if DEBUG
++	PE_parse_boot_argn("hfs_corruption_panics", &hfs_corruption_panics, sizeof(hfs_corruption_panics));
++#endif
++
++	/* The HFSEncodings kext's start(): its converters must exist before any mount. */
++	hfs_converterinit();
++
++	struct vnodeopv_desc *op_descs[] = {
++		&hfs_vnodeop_opv_desc,
++		&hfs_specop_opv_desc,
++#if FIFO
++		&hfs_fifoop_opv_desc,
++#endif
++	};
++
++#ifndef VFS_TBLVNOP_SECLUDE_RENAME
++#define VFS_TBLVNOP_SECLUDE_RENAME 0
++#endif
++
++	struct vfs_fsentry vfe = {
++		.vfe_vfsops = &hfs_vfsops,
++		.vfe_vopcnt = sizeof(op_descs) / sizeof(op_descs[0]),
++		.vfe_opvdescs = op_descs,
++		.vfe_fsname = "hfs",
++		.vfe_flags = (VFS_TBLNOTYPENUM | VFS_TBLLOCALVOL | VFS_TBLREADDIR_EXTENDED
++		    | VFS_TBL64BITREADY | VFS_TBLVNOP_PAGEOUTV2 | VFS_TBLVNOP_PAGEINV2
++		    | VFS_TBLTHREADSAFE | VFS_TBLCANMOUNTROOT | VFS_TBLVNOP_SECLUDE_RENAME
++		    | VFS_TBLNATIVEXATTR)
++	};
++
++	int ret = vfs_fsadd(&vfe, &sweet_hfs_vfs_handle);
++	if (ret) {
++		panic("SWEET HFS: vfs_fsadd failed: %d", ret);
++	}
++
++	hfs_init_zones();
++	hfs_sysctl_register();
++
++	uint32_t num_cpus;
++	size_t sz = sizeof(num_cpus);
++
++	if (sysctlbyname("hw.physicalcpu", &num_cpus, &sz, NULL, 0) == 0) {
++		if ((2 * num_cpus) > MAX_CACHED_ORIGINS_DEFAULT) {
++			_hfs_max_origins = 2 * num_cpus;
++			_hfs_max_file_origins = 2 * num_cpus;
++		} else if ((2 * num_cpus) > MAX_CACHED_FILE_ORIGINS_DEFAULT) {
++			_hfs_max_file_origins = 2 * num_cpus;
++		}
++	}
++
++	printf("SWEET HFS: hfs-627.100.6 registered\n");
++}
++
++/* Built in, not a loadable kext: there is no kext to retain per mount. */
++OSKextLoadTag
++sweet_hfs_current_load_tag(void)
++{
++	return kOSKextInvalidLoadTag;
++}
++
++int
++hfs_is_ejectable(__unused const char *cdev_name)
++{
++	return 0;
++}
++
++void
++hfs_iterate_media_with_content(__unused const char *content_uuid_cstring,
++    __unused int (*func)(const char *bsd_name, const char *uuid_str, void *arg),
++    __unused void *arg)
++{
++}
++
++kern_return_t
++hfs_get_platform_serial_number(char *serial_number_str, uint32_t len)
++{
++	if (len < 1) {
++		return 0;
++	}
++	serial_number_str[0] = '\0';
++	return KERN_NOT_SUPPORTED;
++}

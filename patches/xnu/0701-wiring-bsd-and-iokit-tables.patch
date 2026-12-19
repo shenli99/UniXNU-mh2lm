@@ -1,0 +1,517 @@
+Subject: [PATCH] L7: Wire BSD/IOKit build file lists and ADT KernelConfigTables personalities
+
+Layer: 7 (Final Build & IOKit Registration Wiring)
+Depends on: L0-L6 (all preceding patches)
+License: APSL-2.0 / BSD-2-Clause-Patent
+
+Wires all MH2LM/SM8150 BSD and IOKit driver sources into bsd/conf/files,
+iokit/conf/files.arm64, and iokit/KernelConfigTables.cpp in the exact
+ADT matching order validated on hardware.
+
+Files (3):
+ bsd/conf/files               |  52 ++++++++
+ iokit/KernelConfigTables.cpp | 304 +++++++++++++++++++++++++++++++++++++++++++
+ iokit/conf/files.arm64       | 101 ++++++++++++++
+ 3 files changed, 457 insertions(+)
+---
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 4427401..687a384 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -104,6 +104,11 @@ bsd/dev/dtrace/fasttrap.c		optional config_dtrace
+ bsd/dev/random/randomdev.c		standard
+ 
+ bsd/dev/memdev.c			standard
++bsd/dev/sweet_ufs.c			standard
++bsd/dev/sweet_sample.c			standard
++bsd/dev/sweet_wifi_net.c		standard
++bsd/dev/sweet_pdp_net.c			standard
++bsd/dev/sweet_apple80211.c		standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+@@ -361,6 +366,9 @@ bsd/security/audit/audit_syscalls.c		standard
+ bsd/security/audit/audit_worker.c		optional config_audit
+ 
+ bsd/pthread/pthread_shims.c		standard
++bsd/pthread/sweet_pthread_init.c	standard
++bsd/pthread/sweet_pthread_support.c	standard
++bsd/pthread/sweet_pthread_synch.c	standard
+ bsd/pthread/pthread_priority.c		standard
+ bsd/pthread/pthread_workqueue.c		standard
+ 
+@@ -378,6 +386,50 @@ bsd/kern/kern_core.c			optional config_coredump
+ bsd/kern/kern_credential.c		standard
+ bsd/kern/kern_crossarch.c		standard
+ bsd/kern/kern_cs.c			standard
++bsd/kern/sweet_amfi.c			standard
++
++# Apple OSS hfs-627.100.6, staged by xnu/patches/0026-stage-hfs.sh
++bsd/sweet_hfs/core/BTree.c		optional sweet_hfs
++bsd/sweet_hfs/core/BTreeAllocate.c		optional sweet_hfs
++bsd/sweet_hfs/core/BTreeMiscOps.c		optional sweet_hfs
++bsd/sweet_hfs/core/BTreeNodeOps.c		optional sweet_hfs
++bsd/sweet_hfs/core/BTreeNodeReserve.c		optional sweet_hfs
++bsd/sweet_hfs/core/BTreeScanner.c		optional sweet_hfs
++bsd/sweet_hfs/core/BTreeTreeOps.c		optional sweet_hfs
++bsd/sweet_hfs/core/BTreeWrapper.c		optional sweet_hfs
++bsd/sweet_hfs/core/CatalogUtilities.c		optional sweet_hfs
++bsd/sweet_hfs/core/FileExtentMapping.c		optional sweet_hfs
++bsd/sweet_hfs/core/FileIDsServices.c		optional sweet_hfs
++bsd/sweet_hfs/core/MacOSStubs.c		optional sweet_hfs
++bsd/sweet_hfs/core/UnicodeWrappers.c		optional sweet_hfs
++bsd/sweet_hfs/core/VolumeAllocation.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_attrlist.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_btreeio.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_catalog.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_chash.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_cnode.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_cprotect.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_endian.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_extents.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_fsinfo.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_hotfiles.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_journal.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_link.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_lookup.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_notification.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_quota.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_readwrite.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_resize.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_search.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_vfsops.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_vfsutils.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_vnops.c		optional sweet_hfs
++bsd/sweet_hfs/core/hfs_xattr.c		optional sweet_hfs
++bsd/sweet_hfs/core/rangelist.c		optional sweet_hfs
++bsd/sweet_hfs/hfs_encodings/hfs_encodinghint.c		optional sweet_hfs
++bsd/sweet_hfs/hfs_encodings/hfs_encodings.c		optional sweet_hfs
++bsd/sweet_hfs/sweet_hfs_iokit.c		optional sweet_hfs
++
+ bsd/kern/kern_csr.c			optional config_csr
+ bsd/kern/kern_debug.c			standard
+ bsd/kern/kern_symfile.c			standard
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 2b14eda..f5fbdc7 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -34,6 +34,310 @@
+ 
+ const char * gIOKernelConfigTables =
+     "("
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++    "   {"
++    "     'IOClass'         = GenericInterruptController;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'arm,gic-v3';"
++    "   },"
++    "   {"
++    "     'IOClass'         = TLMMGPIOController;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,tlmm-sm8150';"
++    "   },"
++#if defined(ARM64_BOARD_CONFIG_MH2LM)
++    "   {"
++    "     'IOClass'         = SweetTouchPanel;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'sweet,touch-panel';"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetPanelPins;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'sweet,panel-pins';"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetRPMh;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'sweet,rpmh';"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetMDSS;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'sweet,mdss';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomClockProvider;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'sweet,clock-provider';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomGCC;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'sweet,gcc';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomDispCC;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'sweet,dispcc';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomRPMhCC;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'sweet,rpmhcc';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomRSCChannel;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'sweet,rsc-channel';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomRSCChannel;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'sweet,display-rsc-channel';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomPDC;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,sm8150-pdc';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomSMMU;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,sm8150-apps-smmu';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomSMMU;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,sm8150-gpu-smmu';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomQupClock;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,sm8150-qup0-clock';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomQupClock;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,sm8150-qup2-clock';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomGPIDMA;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,sm8150-gpi-dma0';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomGPIDMA;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,sm8150-gpi-dma2';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomDWC3;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,sm8150-dwc3';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomUFS;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,sm8150-ufshci';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomRTC;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,pm8150-rtc';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomSCM;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,sm8150-scm';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomTcsrMutex;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,sm8150-tcsr-mutex';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomSMEM;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,sm8150-smem';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomAPCS;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,sm8150-apcs-hmss-global';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomQMP;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,sm8150-qmp-aop';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomSMP2P;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,sm8150-smp2p';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomGLINK;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,sm8150-glink';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomQRTR;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,sm8150-qrtr';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomPIL;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,sm8150-pil';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomICNSS;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,sm8150-icnss';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomIPA;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,sm8150-ipa';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomBaseband;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'baseband,n41';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomGpuCC;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,sm8150-gpucc';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomAdreno640;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,adreno-640';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomQUPv3;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,qupv3-geni-se';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomGeniI2C;"
++    "     'IOProviderClass' = IOQcomGeniSEDevice;"
++    "     'IONameMatch'     = 'qcom,i2c-geni';"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetSynapticsTCM;"
++    "     'IOProviderClass' = IOQcomGeniI2CDevice;"
++    "     'IONameMatch'     = 'syna,tcm-i2c';"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomDW7800;"
++    "     'IOProviderClass' = IOQcomGeniI2CDevice;"
++    "     'IONameMatch'     = 'dongwoon,dw7800';"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetSpmiInterruptMux;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,sm8150-spmi-mux';"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetPmicAdc5;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,pm8150b-adc5';"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetPmicKeys;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,pm8150-keys';"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetPlatformExpert;"
++    "     'IOProviderClass' = IOPlatformExpertDevice;"
++    "     'IONameMatch'     = 'lge,mh2lm';"
++    "     'IOProbeScore'    = 10000:32;"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOQcomCpuOsm;"
++    "     'IOProviderClass' = SweetPlatformExpert;"
++    "     'IOMatchCategory' = IOQcomCpuOsm;"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetCPU;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,kryo485';"
++    "     'IOProbeScore'    = 10000:32;"
++    "   },"
++#elif defined(ARM64_BOARD_CONFIG_GUACAMOLE)
++    "   {"
++    "     'IOClass'         = SweetPlatformExpert;"
++    "     'IOProviderClass' = IOPlatformExpertDevice;"
++    "     'IONameMatch'     = 'oneplus,guacamole';"
++    "     'IOProbeScore'    = 10000:32;"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetCPU;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,kryo485';"
++    "     'IOProbeScore'    = 10000:32;"
++    "   },"
++#else /* SWEET board */
++    "   {"
++    "     'IOClass'         = SweetPlatformExpert;"
++    "     'IOProviderClass' = IOPlatformExpertDevice;"
++    "     'IONameMatch'     = 'xiaomi,sweet';"
++    "     'IOProbeScore'    = 10000:32;"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetCPU;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'qcom,kryo470';"
++    "     'IOProbeScore'    = 10000:32;"
++    "   },"
++#endif /* ARM64_BOARD_CONFIG_GUACAMOLE */
++    "   {"
++    "     'IOClass'         = AppleKeyStore;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = AppleKeyStore;"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOWatchdog;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = IOWatchdog;"
++    "   },"
++    "   {"
++    "     'IOClass'         = IOCoreSurfaceRoot;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = IOCoreSurfaceRoot;"
++    "   },"
++    "   {"
++    "     'IOClass'         = AppleCLCD;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'sweet,display';"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetHIDButtons;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetHIDButtons;"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetHIDTouch;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetHIDTouch;"
++    "   },"
++    "   {"
++    "     'IOClass'         = AppleSmartBatteryManager;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = AppleSmartBatteryManager;"
++    "   },"
++#if defined(ARM64_BOARD_CONFIG_MH2LM)
++    "   {"
++    "     'IOClass'         = IONetworkStack;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = IONetworkStack;"
++    "   },"
++#endif
++#endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index f731d43..439c54b 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -5,3 +5,104 @@ iokit/Kernel/IOPMrootDomain.cpp    					optional iokitcpp
+ 
+ # SMP
+ iokit/Kernel/arm/AppleARMSMP.cpp    					optional iokitcpp
++
++# SWEET device-tree platform (empty translation unit on other boards)
++iokit/Kernel/arm/SweetPlatformExpert.cpp                         optional iokitcpp
++iokit/Kernel/arm/SweetBoard.cpp                                  optional iokitcpp
++
++iokit/Kernel/arm/SweetCPU.cpp                                    optional iokitcpp
++iokit/Kernel/arm/GenericInterruptController.cpp                   optional iokitcpp
++iokit/Kernel/arm/IOQcomPDC.cpp                                   optional iokitcpp
++iokit/Kernel/arm/IOQcomSMMU.cpp                                  optional iokitcpp
++iokit/Kernel/arm/IOQcomIommuDomain.cpp                           optional iokitcpp
++iokit/Kernel/arm/IOQcomGpiRing.cpp                               optional iokitcpp
++iokit/Kernel/arm/IOQcomQupClock.cpp                              optional iokitcpp
++iokit/Kernel/arm/IOQcomGPIDMA.cpp                                optional iokitcpp
++iokit/Kernel/arm/IOQcomQUPv3.cpp                                 optional iokitcpp
++iokit/Kernel/arm/IOQcomGeniI2C.cpp                               optional iokitcpp
++iokit/Kernel/arm/SweetSynapticsTCM.cpp                           optional iokitcpp
++iokit/Kernel/arm/IOQcomDWC3.cpp                                  optional iokitcpp
++iokit/Kernel/arm/IOQcomDWC3Gadget.cpp                            optional iokitcpp
++iokit/Kernel/arm/IOQcomUFS.cpp                                   optional iokitcpp
++iokit/Kernel/arm/IOQcomRTC.cpp                                   optional iokitcpp
++iokit/Kernel/arm/IOQcomRscSleepTcs.cpp                           optional iokitcpp
++iokit/Kernel/arm/TLMMGPIOController.cpp                          optional iokitcpp
++iokit/Kernel/arm/IOQcomSPMI.cpp                                  optional iokitcpp
++iokit/Kernel/arm/SweetSpmiInterruptMux.cpp                       optional iokitcpp
++iokit/Kernel/arm/SweetSpmiMuxClient.cpp                          optional iokitcpp
++iokit/Kernel/arm/SweetPmicKeys.cpp                               optional iokitcpp
++iokit/Kernel/arm/SweetEntitlements.cpp                           optional iokitcpp
++iokit/Kernel/arm/SweetKeyStore.cpp                               optional iokitcpp
++iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitcpp
++iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
++iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
++iokit/Kernel/arm/SweetPmicPower.cpp                                optional iokitcpp
++iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
++iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
++iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
++iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
++iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp             optional iokitcpp
++
++iokit/Kernel/arm/SweetAdc5Client.cpp                               optional iokitcpp
++iokit/Kernel/arm/SweetPmicAdc5.cpp                                optional iokitcpp
++
++iokit/Kernel/arm/SweetMDSS.cpp                                    optional iokitcpp
++
++iokit/Kernel/arm/SweetRPMh.cpp                                    optional iokitcpp
++iokit/Kernel/arm/SweetRPMhExecutor.cpp                            optional iokitcpp
++iokit/Kernel/arm/SweetAppsDoor.cpp                                optional iokitcpp
++iokit/Kernel/arm/SweetAppsLine.cpp                                optional iokitcpp
++iokit/Kernel/arm/SweetAppsQueue.cpp                               optional iokitcpp
++
++iokit/Kernel/arm/IOQcomClock.cpp                                   optional iokitcpp
++iokit/Kernel/arm/IOQcomGCC.cpp                                     optional iokitcpp
++iokit/Kernel/arm/IOQcomDispCC.cpp                                  optional iokitcpp
++iokit/Kernel/arm/SweetDispBranchDoor.cpp                           optional iokitcpp
++iokit/Kernel/arm/SweetDispPllDoor.cpp                              optional iokitcpp
++iokit/Kernel/arm/SweetDispRcgDoor.cpp                              optional iokitcpp
++iokit/Kernel/arm/SweetDispDomainDoor.cpp                           optional iokitcpp
++iokit/Kernel/arm/SweetClockLeaseDoor.cpp                           optional iokitcpp
++iokit/Kernel/arm/IOQcomRPMhCC.cpp                                  optional iokitcpp
++iokit/Kernel/arm/IOQcomRPMhVRM.cpp                                 optional iokitcpp
++iokit/Kernel/arm/IOQcomRPMhARC.cpp                                 optional iokitcpp
++iokit/Kernel/arm/IOQcomRPMhBCM.cpp                                 optional iokitcpp
++iokit/Kernel/arm/IOQcomDispBCM.cpp                                 optional iokitcpp
++iokit/Kernel/arm/IOQcomRSC.cpp                                     optional iokitcpp
++iokit/Kernel/arm/SweetDispRscDoor.cpp                              optional iokitcpp
++iokit/Kernel/arm/SweetDispLine.cpp                                 optional iokitcpp
++iokit/Kernel/arm/SweetDispRscExecutor.cpp                          optional iokitcpp
++iokit/Kernel/arm/SweetRSCDatabase.cpp                              optional iokitcpp
++
++iokit/Kernel/arm/SweetPanelPins.cpp                               optional iokitcpp
++
++iokit/Kernel/arm/SweetTouchPanel.cpp                              optional iokitcpp
++iokit/Kernel/arm/IOQcomSCM.cpp                                    optional iokitcpp
++iokit/Kernel/arm/IOQcomTcsrMutex.cpp                              optional iokitcpp
++iokit/Kernel/arm/IOQcomSMEM.cpp                                   optional iokitcpp
++iokit/Kernel/arm/IOQcomAPCS.cpp                                   optional iokitcpp
++iokit/Kernel/arm/IOQcomQMP.cpp                                    optional iokitcpp
++iokit/Kernel/arm/IOQcomSMP2P.cpp                                  optional iokitcpp
++iokit/Kernel/arm/IOQcomGLINK.cpp                                  optional iokitcpp
++iokit/Kernel/arm/IOQcomQRTR.cpp                                   optional iokitcpp
++iokit/Kernel/arm/IOQcomQMI.cpp                                    optional iokitcpp
++iokit/Kernel/arm/IOQcomPIL.cpp                                    optional iokitcpp
++iokit/Kernel/arm/IOQcomModemServices.cpp                          optional iokitcpp
++iokit/Kernel/arm/IOQcomBaseband.cpp                               optional iokitcpp
++iokit/Kernel/arm/IOQcomIPA.cpp                                    optional iokitcpp
++iokit/Kernel/arm/IOQcomExt4.cpp                                   optional iokitcpp
++iokit/Kernel/arm/IOQcomICNSS.cpp                                  optional iokitcpp
++iokit/Kernel/arm/IOQcomWcn3990.cpp                                optional iokitcpp
++iokit/Kernel/arm/IOQcomWcn3990Codec.cpp                           optional iokitcpp
++iokit/Kernel/arm/IOQcomWcn3990Transport.cpp                       optional iokitcpp
++iokit/Kernel/arm/IOQcomWcn3990Eapol.cpp                           optional iokitcpp
++iokit/Kernel/arm/IOQcomWcn3990Bridge.cpp                          optional iokitcpp
++iokit/Kernel/arm/IOQcomWpaCrypto.cpp                              optional iokitcpp
++iokit/Kernel/arm/IOQcomSaeCrypto.cpp                              optional iokitcpp
++iokit/Kernel/arm/IOQcomWlanInterface.cpp                          optional iokitcpp
++iokit/Kernel/arm/IOQcomGpuCC.cpp                                  optional iokitcpp
++iokit/Kernel/arm/IOQcomAdrenoGmu.cpp                              optional iokitcpp
++iokit/Kernel/arm/IOQcomAdrenoCp.cpp                               optional iokitcpp
++iokit/Kernel/arm/IOQcomAdrenoUserClient.cpp                       optional iokitcpp
++iokit/Kernel/arm/IOQcomAdreno640.cpp                              optional iokitcpp
++iokit/Kernel/arm/IOQcomCpuOsm.cpp                                 optional iokitcpp
++iokit/Kernel/arm/IOQcomDW7800.cpp                                 optional iokitcpp

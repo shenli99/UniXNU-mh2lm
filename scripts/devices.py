@@ -100,47 +100,6 @@ DEVICES = {
         'memory_frequency': 2133000000,
         'bus_frequency': 100000000,
     },
-
-    'mh2lm': {
-        # LG G8X ThinQ (LM-G850, SM8150). 同 SoC 的 GIC/timer/UFS 直接沿用 guacamole 的
-        # 数值（已在 android-mh2lm.dtb 里核对：gic@17a00000、timer@17c20000、ufshc@1d84000）。
-        # 显示与内存布局来自 mh2lm 自己的数据，见每项注释。
-        'name': 'LG G8X ThinQ (mh2lm, SM8150)',
-        # 根 compatible 里的板级名。16K 内核（ios-mh2lm 0103）的 SweetPlatformExpert 按它匹配；
-        # 4K 线的 ArmDTPlatform 按节点名 device-tree 匹配，不看这一项。
-        'board_compat': 'lge,mh2lm',
-        'soc_compat': 'qcom,sm8150',
-        # TODO(verify): 内核可管理 RAM。目前取 mh2lm 内存映射里 0xC4000000 起的那段；
-        # 真机 /memory 由 ABL 填，需要在 UEFI 里打印一份再定。
-        'phys_base': 0xc4000000,
-        'mem_size': 0x7c000000,
-        'high_phys_base': 0x140000000,
-        'high_mem_size': 0x40000000,
-        'gicd': 0x17a00000,
-        'gicd_size': 0x10000,
-        'gicr': 0x17a60000,
-        'gicr_size': 0x100000,
-        'timebase': 19200000,
-        'vtimer_intid': 19,
-        # android-mh2lm.dtb: reserved-memory/splash_region = 0x9C000000 + 0x02400000，
-        # 但 ABL 实际扫描输出的是 Mu 内存映射里的 "Display Reserved" = 0x9D200000 + 0x01200000：
-        # 证据 1：lg-mh2lm 的 PlatformMemoryMapLib.c:25（Display Reserved 0x9D200000 0x01200000）；
-        # 证据 2：SimpleFbDxe 按名字找这块区域，M1/M2 的菜单与日志画在它上面，面板可见。
-        # 所以内核 console 必须写 0x9D200000，写 0x9C000000 只会进 splash 区、屏幕无变化。
-        'fb': 0x9D200000,
-        'fb_size': 0x01200000,
-        'fb_w': 1080,
-        'fb_h': 2340,
-        'fb_stride': 1080 * 4,
-        'ufs': 0x01d84000,
-        'ufs_size': 0x3000,
-        'cpu_compat': 'qcom,kryo485',
-        'cpus': 8,
-        'cpu_regs': [0, 0x100, 0x200, 0x300, 0x400, 0x500, 0x600, 0x700],
-        'cpu_clocks': [1785600000] * 4 + [2419200000] * 3 + [2841600000],   # verify: opp tables
-        'memory_frequency': 2133000000,
-        'bus_frequency': 100000000,
-    },
 }
 
 

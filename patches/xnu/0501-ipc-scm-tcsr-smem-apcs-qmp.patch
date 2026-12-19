@@ -1,0 +1,3977 @@
+Subject: [PATCH] L5: SM8150 low-level heterogeneous IPC (SCM SMC64, TCSR mutex, SMEM v12, APCS, QMP)
+
+Layer: 5 (Heterogeneous IPC — Low-Level Transport)
+Depends on: L3 (0301-0302)
+IOClass: IOQcomSCM, IOQcomTcsrMutex, IOQcomSMEM, IOQcomAPCS, IOQcomQMP
+ADT Match: qcom,sm8150-scm, qcom,sm8150-tcsr-mutex, qcom,sm8150-smem,
+           qcom,sm8150-apcs-hmss-global, qcom,sm8150-qmp-aop
+License: BSD-2-Clause-Patent
+References: LineageOS/android_kernel_lge_sm8150, Sr-0w/hotdog-linux-bringup
+
+Implements H0-H2 SoC IPC primitives: TrustZone SMC64 call bridge, TCSR
+hardware spinlock, Qualcomm SMEM v12 shared memory allocator, APCS HMSS
+doorbell mailbox, and AOP MSGRAM QMP channel (SPI 389).
+
+Files (10):
+ iokit/Kernel/arm/IOQcomAPCS.cpp      | 310 ++++++++++++
+ iokit/Kernel/arm/IOQcomAPCS.h        | 111 +++++
+ iokit/Kernel/arm/IOQcomQMP.cpp       | 830 +++++++++++++++++++++++++++++++
+ iokit/Kernel/arm/IOQcomQMP.h         | 199 ++++++++
+ iokit/Kernel/arm/IOQcomSCM.cpp       | 678 +++++++++++++++++++++++++
+ iokit/Kernel/arm/IOQcomSCM.h         | 218 ++++++++
+ iokit/Kernel/arm/IOQcomSMEM.cpp      | 929 +++++++++++++++++++++++++++++++++++
+ iokit/Kernel/arm/IOQcomSMEM.h        | 164 +++++++
+ iokit/Kernel/arm/IOQcomTcsrMutex.cpp | 353 +++++++++++++
+ iokit/Kernel/arm/IOQcomTcsrMutex.h   |  98 ++++
+ 10 files changed, 3890 insertions(+)
+---
+diff --git a/iokit/Kernel/arm/IOQcomAPCS.cpp b/iokit/Kernel/arm/IOQcomAPCS.cpp
+new file mode 100644
+index 0000000..9362e97
+--- /dev/null
++++ b/iokit/Kernel/arm/IOQcomAPCS.cpp
+@@ -0,0 +1,310 @@
++/*
++ * Qualcomm SM8150 APCS HMSS Global IPC Doorbell IOService (H2a).
++ */
++#include "IOQcomAPCS.h"
++
++#if defined(ARM64_BOARD_CONFIG_MH2LM)
++
++#include "IOQcomServiceReady.h"
++#include <IOKit/IOLib.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <libkern/c++/OSData.h>
++#include <pexpert/pexpert.h>
++#include <string.h>
++#define SWEET_LOG_SINK IOLog
++#include "../../../bsd/dev/sweet_log_level.h"
++
++namespace {
++
++static bool
++apcsReadU32Prop(IOService *provider, const char *key, uint32_t *out)
++{
++	if (!provider || !key || !out) return false;
++	OSData *d = OSDynamicCast(OSData, provider->getProperty(key));
++	if (!d || d->getLength() < sizeof(uint32_t) || !d->getBytesNoCopy()) return false;
++	memcpy(out, d->getBytesNoCopy(), sizeof(uint32_t));
++	return true;
++}
++
++static bool
++apcsReadReg0(IOService *provider, uint64_t *paOut, uint64_t *sizeOut)
++{
++	if (!provider || !paOut || !sizeOut) return false;
++	IODeviceMemory *mem = provider->getDeviceMemoryWithIndex(0);
++	if (!mem) return false;
++	*paOut   = (uint64_t)mem->getPhysicalAddress();
++	*sizeOut = (uint64_t)mem->getLength();
++	return (*paOut != 0ULL && *sizeOut != 0ULL);
++}
++
++
++} /* namespace */
++
++OSDefineMetaClassAndStructors(IOQcomAPCS, IOService);
++IOQcomSingletonSlot<IOQcomAPCS> IOQcomAPCS::sSlot = { NULL, NULL };
++
++IOQcomAPCS *
++IOQcomAPCS::copyController(void)
++{
++	return sSlot.copy();
++}
++
++IONotifier *
++IOQcomAPCS::watchController(IOQcomApcsReadyCallback cb, void *ctx)
++{
++	return ioQcomWatchService<IOQcomAPCS>("IOQcomAPCS", cb, ctx);
++}
++
++IOQcomAPCS *
++IOQcomAPCS::waitForController(uint64_t timeoutNs)
++{
++	return ioQcomWaitForService<IOQcomAPCS>("IOQcomAPCS", sSlot, timeoutNs);
++}
++
++void
++IOQcomAPCS::writeIpc32(uint32_t val) const
++{
++#if defined(__aarch64__)
++	/* Ensure prior SMEM / MSGRAM payload stores are visible before ringing. */
++	__asm__ volatile("dsb st" ::: "memory");
++	*(volatile uint32_t *)(fBase + fIpcOffset) = val;
++	__asm__ volatile("dsb oshst" ::: "memory");
++#else
++	__atomic_thread_fence(__ATOMIC_RELEASE);
++	*(volatile uint32_t *)(fBase + fIpcOffset) = val;
++	__atomic_thread_fence(__ATOMIC_SEQ_CST);
++#endif
++}
++
++bool
++IOQcomAPCS::init(OSDictionary *dictionary)
++{
++	if (!IOService::init(dictionary)) return false;
++	fLock = NULL;
++	fProvider = NULL;
++	fMap = NULL;
++	fBasePa = 0ULL;
++	fRegSize = 0ULL;
++	fBase = 0;
++	fIpcOffset = kIOQcomApcsDefaultIpcOffset;
++	fReady = false;
++	fStopping = false;
++	fSuperStarted = false;
++	fTotalRings = 0ULL;
++	fLastMask = 0u;
++	memset(fBitRings, 0, sizeof(fBitRings));
++	return true;
++}
++
++bool
++IOQcomAPCS::start(IOService *provider)
++{
++	if (!provider || !IOService::start(provider)) return false;
++	fSuperStarted = true;
++
++	uint32_t abi = 0u;
++	if (!apcsReadU32Prop(provider, "sweet,apcs-abi", &abi) || abi != kIOQcomApcsAbiVersion) {
++		SWEET_LOG_ERROR("SWEET APCS: planID=H2 phase=start result=%d detail=invalid-abi\n",
++		    kIOReturnBadArgument);
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	uint32_t enabled = 1u;
++	(void)PE_parse_boot_argn("sweetapcs", &enabled, sizeof(enabled));
++	if (enabled == 0u) {
++		SWEET_LOG_INFO("SWEET APCS: planID=H2 phase=start result=0 detail=boot-arg-disabled writes=0\n");
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	uint64_t basePa = 0ULL, regSize = 0ULL;
++	if (!apcsReadReg0(provider, &basePa, &regSize) || regSize < 0x10u) {
++		SWEET_LOG_ERROR("SWEET APCS: planID=H2 phase=start result=%d detail=invalid-reg\n",
++		    kIOReturnBadArgument);
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	uint32_t ipcOff = kIOQcomApcsDefaultIpcOffset;
++	(void)apcsReadU32Prop(provider, "sweet,apcs-ipc-offset", &ipcOff);
++	if ((ipcOff & 3u) != 0u || (uint64_t)ipcOff + sizeof(uint32_t) > regSize) {
++		SWEET_LOG_ERROR("SWEET APCS: planID=H2 phase=start result=%d detail=invalid-ipc-off off=%#x\n",
++		    kIOReturnBadArgument, ipcOff);
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	fLock = IOSimpleLockAlloc();
++	if (!fLock) {
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	if (sSlot.isOwned()) {
++		SWEET_LOG_WARN("SWEET APCS: planID=H2 phase=start result=%d detail=already-owned\n",
++		    kIOReturnBusy);
++		releaseResources();
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	IOMemoryMap *map = provider->mapDeviceMemoryWithIndex(0);
++	if (!map || !map->getVirtualAddress()) {
++		if (map) map->release();
++		SWEET_LOG_ERROR("SWEET APCS: planID=H2 phase=start result=%d detail=map-failed pa=%#llx\n",
++		    kIOReturnNoMemory, (unsigned long long)basePa);
++		releaseResources();
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	provider->retain();
++	fProvider  = provider;
++	fMap       = map;
++	fBasePa    = basePa;
++	fRegSize   = regSize;
++	fBase      = (vm_offset_t)map->getVirtualAddress();
++	fIpcOffset = ipcOff;
++
++	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fLock);
++	fReady = true;
++	IOSimpleLockUnlockEnableInterrupt(fLock, saved);
++
++	if (!sSlot.publish(this)) {
++		saved = IOSimpleLockLockDisableInterrupt(fLock);
++		fReady = false;
++		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
++		SWEET_LOG_WARN("SWEET APCS: planID=H2 phase=start result=%d detail=already-owned\n",
++		    kIOReturnBusy);
++		releaseResources();
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	/* Strictly 0 MMIO writes at start(): IPC register is write-1-to-ring. */
++	SWEET_LOG_INFO(
++	    "SWEET APCS: planID=H2 phase=start result=0 base=%#llx size=%#llx ipc-off=%#x bits=%u writes=0\n",
++	    (unsigned long long)fBasePa, (unsigned long long)fRegSize, fIpcOffset, kIOQcomApcsMaxBits);
++
++	setProperty("SweetApcsABI", (unsigned long long)kIOQcomApcsAbiVersion, 32);
++	setProperty("SweetApcsIpcOffset", (unsigned long long)fIpcOffset, 32);
++	registerService();
++	return true;
++}
++
++IOReturn
++IOQcomAPCS::ringBit(uint32_t bit)
++{
++	if (bit >= kIOQcomApcsMaxBits) return kIOReturnBadArgument;
++	return ringMask(1u << bit);
++}
++
++IOReturn
++IOQcomAPCS::ringMask(uint32_t mask)
++{
++	if (mask == 0u) return kIOReturnBadArgument;
++	if (!fLock) return kIOReturnNotReady;
++
++	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fLock);
++	if (!fReady || fStopping || !fBase) {
++		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
++		return kIOReturnNotReady;
++	}
++	writeIpc32(mask);
++	fTotalRings++;
++	fLastMask = mask;
++	uint32_t m = mask;
++	while (m != 0u) {
++		uint32_t b = (uint32_t)__builtin_ctz(m);
++		m &= ~(1u << b);
++		fBitRings[b]++;
++	}
++	IOSimpleLockUnlockEnableInterrupt(fLock, saved);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOQcomAPCS::copySnapshot(IOQcomApcsSnapshot *out)
++{
++	if (!out) return kIOReturnBadArgument;
++	memset(out, 0, sizeof(*out));
++	if (!fLock) return kIOReturnNotReady;
++
++	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fLock);
++	out->ready      = fReady && !fStopping;
++	out->basePa     = fBasePa;
++	out->regSize    = fRegSize;
++	out->ipcOffset  = fIpcOffset;
++	out->totalRings = fTotalRings;
++	out->lastMask   = fLastMask;
++	memcpy(out->bitRings, fBitRings, sizeof(out->bitRings));
++	IOSimpleLockUnlockEnableInterrupt(fLock, saved);
++	return kIOReturnSuccess;
++}
++
++void
++IOQcomAPCS::shutdown(void)
++{
++	sSlot.unpublish(this);
++	if (fLock) {
++		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fLock);
++		fStopping = true;
++		fReady = false;
++		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
++	}
++}
++
++void
++IOQcomAPCS::releaseResources(void)
++{
++	if (fMap) {
++		fMap->release();
++		fMap = NULL;
++	}
++	fBase = 0;
++	if (fProvider) {
++		fProvider->release();
++		fProvider = NULL;
++	}
++	if (fLock) {
++		IOSimpleLockFree(fLock);
++		fLock = NULL;
++	}
++}
++
++bool
++IOQcomAPCS::willTerminate(IOService *provider, IOOptionBits options)
++{
++	shutdown();
++	return IOService::willTerminate(provider, options);
++}
++
++void
++IOQcomAPCS::stop(IOService *provider)
++{
++	shutdown();
++	releaseResources();
++	if (fSuperStarted) {
++		fSuperStarted = false;
++		IOService::stop(provider);
++	}
++}
++
++void
++IOQcomAPCS::free(void)
++{
++	shutdown();
++	releaseResources();
++	IOService::free();
++}
++
++#endif /* ARM64_BOARD_CONFIG_MH2LM */
+diff --git a/iokit/Kernel/arm/IOQcomAPCS.h b/iokit/Kernel/arm/IOQcomAPCS.h
+new file mode 100644
+index 0000000..cefb98e
+--- /dev/null
++++ b/iokit/Kernel/arm/IOQcomAPCS.h
+@@ -0,0 +1,111 @@
++/*
++ * Qualcomm SM8150 APCS HMSS Global IPC Doorbell IOService (H2a).
++ *
++ * ADT-matched singleton (/arm-io/apcs-ipc, "qcom,sm8150-apcs-hmss-global"):
++ *   - MMIO base 0x17c00000 / 0x1000, IPC register at offset 0x0c (0x17c0000C).
++ *   - 32 write-1-to-ring outbound doorbell bits shared by AOP QMP (bit 0),
++ *     CDSP GLINK/SMP2P (bits 4/6), ADSP GLINK/SMP2P (bits 8/10),
++ *     MPSS GLINK/SMP2P (bits 12/14), and SLPI GLINK/SMP2P (bits 24/26).
++ *   - Strictly 0 MMIO writes at start().
++ */
++#ifndef IOQCOM_APCS_H
++#define IOQCOM_APCS_H
++
++#include <stdint.h>
++#include <stdbool.h>
++#include <stddef.h>
++
++#ifdef __cplusplus
++#if defined(ARM64_BOARD_CONFIG_MH2LM)
++
++#include <IOKit/IOService.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOMemoryDescriptor.h>
++
++enum : uint32_t {
++	kIOQcomApcsAbiVersion        = 1u,
++	kIOQcomApcsDefaultIpcOffset  = 0x0cu,
++	kIOQcomApcsMaxBits           = 32u,
++
++	/* SM8150 APCS HMSS Global IPC outbound doorbell bits (sm8150.dtsi). */
++	kIOQcomApcsBitAopQmp         = 0u,
++	kIOQcomApcsBitCdspGlink      = 4u,
++	kIOQcomApcsBitCdspSmp2p      = 6u,
++	kIOQcomApcsBitAdspGlink      = 8u,
++	kIOQcomApcsBitAdspSmp2p      = 10u,
++	kIOQcomApcsBitMpssGlink      = 12u,
++	kIOQcomApcsBitMpssSmp2p      = 14u,
++	kIOQcomApcsBitSlpiGlink      = 24u,
++	kIOQcomApcsBitSlpiSmp2p      = 26u,
++};
++
++struct IOQcomApcsSnapshot {
++	bool     ready;
++	uint64_t basePa;
++	uint64_t regSize;
++	uint32_t ipcOffset;
++	uint64_t totalRings;
++	uint32_t lastMask;
++	uint64_t bitRings[kIOQcomApcsMaxBits];
++};
++
++class IONotifier;
++class IOQcomAPCS;
++
++typedef bool (*IOQcomApcsReadyCallback)(void *ctx, IOQcomAPCS *ctrl);
++
++template <typename T>
++struct IOQcomSingletonSlot;
++
++class IOQcomAPCS : public IOService
++{
++	OSDeclareDefaultStructors(IOQcomAPCS)
++
++public:
++	static IOQcomAPCS *copyController(void);
++	static IONotifier *watchController(IOQcomApcsReadyCallback cb, void *ctx);
++	static IOQcomAPCS *waitForController(uint64_t timeoutNs = 5000000000ULL);
++
++	bool init(OSDictionary *dictionary = NULL) override;
++	bool start(IOService *provider) override;
++	bool willTerminate(IOService *provider, IOOptionBits options) override;
++	void stop(IOService *provider) override;
++	void free(void) override;
++
++	/* Ring a single outbound doorbell bit (0..31) with store-ordering barrier. */
++	IOReturn ringBit(uint32_t bit);
++
++	/* Ring one or more outbound doorbell bits in a single IPC write. */
++	IOReturn ringMask(uint32_t mask);
++
++	IOReturn copySnapshot(IOQcomApcsSnapshot *out);
++
++	/* Virtual MMIO hook for host unit/mutation tests. */
++	virtual void writeIpc32(uint32_t val) const;
++
++protected:
++	void shutdown(void);
++	void releaseResources(void);
++
++	IOSimpleLock *fLock;
++	IOService    *fProvider;
++	IOMemoryMap  *fMap;
++	uint64_t      fBasePa;
++	uint64_t      fRegSize;
++	vm_offset_t   fBase;
++	uint32_t      fIpcOffset;
++	bool          fReady;
++	bool          fStopping;
++	bool          fSuperStarted;
++	uint64_t      fTotalRings;
++	uint32_t      fLastMask;
++	uint64_t      fBitRings[kIOQcomApcsMaxBits];
++
++private:
++	static IOQcomSingletonSlot<IOQcomAPCS> sSlot;
++};
++
++#endif /* ARM64_BOARD_CONFIG_MH2LM */
++#endif /* __cplusplus */
++
++#endif /* IOQCOM_APCS_H */
+diff --git a/iokit/Kernel/arm/IOQcomQMP.cpp b/iokit/Kernel/arm/IOQcomQMP.cpp
+new file mode 100644
+index 0000000..b59a838
+--- /dev/null
++++ b/iokit/Kernel/arm/IOQcomQMP.cpp
+@@ -0,0 +1,830 @@
++/*
++ * Qualcomm SM8150 AOP QMP (Qualcomm Messaging Protocol) Mailbox IOService (H2b).
++ */
++#include "IOQcomQMP.h"
++
++#if defined(ARM64_BOARD_CONFIG_MH2LM)
++
++#include "IOQcomServiceReady.h"
++#include <IOKit/IOLib.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <libkern/c++/OSData.h>
++#include <libkern/c++/OSDictionary.h>
++#include <pexpert/pexpert.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <string.h>
++#define SWEET_LOG_SINK IOLog
++#include "../../../bsd/dev/sweet_log_level.h"
++
++namespace {
++
++static bool
++qmpReadU32Prop(IOService *provider, const char *key, uint32_t *out)
++{
++	if (!provider || !key || !out) return false;
++	OSData *d = OSDynamicCast(OSData, provider->getProperty(key));
++	if (!d || d->getLength() < sizeof(uint32_t) || !d->getBytesNoCopy()) return false;
++	memcpy(out, d->getBytesNoCopy(), sizeof(uint32_t));
++	return true;
++}
++
++static bool
++qmpReadReg0(IOService *provider, uint64_t *paOut, uint64_t *sizeOut)
++{
++	if (!provider || !paOut || !sizeOut) return false;
++	IODeviceMemory *mem = provider->getDeviceMemoryWithIndex(0);
++	if (!mem) return false;
++	*paOut   = (uint64_t)mem->getPhysicalAddress();
++	*sizeOut = (uint64_t)mem->getLength();
++	return (*paOut != 0ULL && *sizeOut != 0ULL);
++}
++
++
++} /* namespace */
++
++OSDefineMetaClassAndStructors(IOQcomQMP, IOService);
++IOQcomSingletonSlot<IOQcomQMP> IOQcomQMP::sSlot = { NULL, NULL };
++
++IOQcomQMP *
++IOQcomQMP::copyController(void)
++{
++	return sSlot.copy();
++}
++
++IONotifier *
++IOQcomQMP::watchController(IOQcomQmpReadyCallback cb, void *ctx)
++{
++	return ioQcomWatchService<IOQcomQMP>("IOQcomQMP", cb, ctx);
++}
++
++IOQcomQMP *
++IOQcomQMP::waitForController(uint64_t timeoutNs)
++{
++	return ioQcomWaitForService<IOQcomQMP>("IOQcomQMP", sSlot, timeoutNs);
++}
++
++uint32_t
++IOQcomQMP::read32(uint32_t off) const
++{
++	uint32_t v = *(const volatile uint32_t *)(fBase + off);
++#if defined(__aarch64__)
++	__asm__ volatile("dmb oshld" ::: "memory");
++#else
++	__atomic_thread_fence(__ATOMIC_ACQUIRE);
++#endif
++	return v;
++}
++
++void
++IOQcomQMP::write32(uint32_t off, uint32_t val) const
++{
++#if defined(__aarch64__)
++	__asm__ volatile("dmb oshst" ::: "memory");
++#else
++	__atomic_thread_fence(__ATOMIC_RELEASE);
++#endif
++	*(volatile uint32_t *)(fBase + off) = val;
++#if defined(__aarch64__)
++	__asm__ volatile("dsb oshst" ::: "memory");
++#else
++	__atomic_thread_fence(__ATOMIC_SEQ_CST);
++#endif
++}
++
++IOReturn
++IOQcomQMP::ringRemote(void)
++{
++	IOQcomAPCS *apcs = NULL;
++	if (fApcs) {
++		apcs = fApcs;
++		apcs->retain();
++	} else {
++		apcs = IOQcomAPCS::copyController();
++	}
++	if (!apcs) return kIOReturnNotReady;
++	IOReturn rc = apcs->ringBit(fDoorbellBit);
++	apcs->release();
++	if (rc == kIOReturnSuccess) {
++		__atomic_add_fetch(&fTxRings, 1ULL, __ATOMIC_RELAXED);
++	}
++	return rc;
++}
++
++void
++IOQcomQMP::interruptHandler(OSObject *target, void *refCon, IOService *nub, int source)
++{
++	(void)refCon; (void)nub; (void)source;
++	IOQcomQMP *self = (IOQcomQMP *)target;
++	if (self) self->handlePrimaryInterrupt();
++}
++
++void
++IOQcomQMP::handlePrimaryInterrupt(void)
++{
++	__atomic_add_fetch(&fRxIrqs, 1ULL, __ATOMIC_RELAXED);
++	if (!fIrqLock) return;
++	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fIrqLock);
++	fIrqEpoch++;
++	thread_wakeup((event_t)&fIrqWaitChan);
++	IOSimpleLockUnlockEnableInterrupt(fIrqLock, saved);
++}
++
++bool
++IOQcomQMP::waitForWordEq(uint32_t off, uint32_t expected, uint32_t timeoutMs)
++{
++	if (!fBase || !fIrqLock) return false;
++
++	uint64_t timeoutAbs = 0ULL;
++	uint64_t pollStepAbs = 0ULL;
++	clock_interval_to_absolutetime_interval(timeoutMs, kMillisecondScale, &timeoutAbs);
++	clock_interval_to_absolutetime_interval(20u, kMillisecondScale, &pollStepAbs);
++	uint64_t deadline = mach_absolute_time() + timeoutAbs;
++
++	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fIrqLock);
++	uint64_t seenEpoch = fIrqEpoch;
++	IOSimpleLockUnlockEnableInterrupt(fIrqLock, saved);
++
++	for (;;) {
++		if (read32(off) == expected) {
++			return true;
++		}
++		if (fStopping) return false;
++		uint64_t now = mach_absolute_time();
++		if (now >= deadline) {
++			return (read32(off) == expected);
++		}
++		if (__atomic_load_n(&fIrqEnabled, __ATOMIC_ACQUIRE)) {
++			saved = IOSimpleLockLockDisableInterrupt(fIrqLock);
++			if (fIrqEpoch != seenEpoch) {
++				seenEpoch = fIrqEpoch;
++				IOSimpleLockUnlockEnableInterrupt(fIrqLock, saved);
++				__atomic_add_fetch(&fIrqWakeups, 1ULL, __ATOMIC_RELAXED);
++				continue;
++			}
++			uint64_t rem = deadline - now;
++			uint64_t wake = now + ((pollStepAbs < rem) ? pollStepAbs : rem);
++			wait_result_t wr = assert_wait_deadline_with_leeway(
++			    (event_t)&fIrqWaitChan, THREAD_UNINT,
++			    TIMEOUT_URGENCY_SYS_CRITICAL, wake, 0);
++			IOSimpleLockUnlockEnableInterrupt(fIrqLock, saved);
++			if (wr == THREAD_WAITING) {
++				wait_result_t br = thread_block(THREAD_CONTINUE_NULL);
++				if (br == THREAD_AWAKENED) {
++					__atomic_add_fetch(&fIrqWakeups, 1ULL, __ATOMIC_RELAXED);
++				} else {
++					__atomic_add_fetch(&fPollRechecks, 1ULL, __ATOMIC_RELAXED);
++				}
++			}
++		} else {
++			__atomic_add_fetch(&fPollRechecks, 1ULL, __ATOMIC_RELAXED);
++			IOSleep(1);
++		}
++	}
++}
++
++bool
++IOQcomQMP::init(OSDictionary *dictionary)
++{
++	if (!IOService::init(dictionary)) return false;
++	fLock = NULL;
++	fIrqLock = NULL;
++	fProvider = NULL;
++	fMap = NULL;
++	fApcs = NULL;
++	fApcsNotifier = NULL;
++	fHandshakeCall = NULL;
++	fBasePa = 0ULL;
++	fRegSize = 0ULL;
++	fBase = 0;
++	fDoorbellBit = kIOQcomQmpDefaultDoorbellBit;
++	fMode = 2u;
++	fMagic = 0u;
++	fVersion = 0u;
++	fFeatures = 0u;
++	fUcoreOff = 0u;
++	fUcoreSize = 0u;
++	fMcoreOff = 0u;
++	fMcoreSize = 0u;
++	fState = kIOQcomQmpLinkDisconnected;
++	fReady = false;
++	fStopping = false;
++	fSuperStarted = false;
++	fIrqRegistered = false;
++	fIrqEnabled = false;
++	fAlreadyOpen = false;
++	fIrqWaitChan = 0u;
++	fIrqEpoch = 0ULL;
++	fTxRings = 0ULL;
++	fRxIrqs = 0ULL;
++	fIrqWakeups = 0ULL;
++	fPollRechecks = 0ULL;
++	fTxMsgs = 0ULL;
++	fTxTimeouts = 0ULL;
++	fTxBusyErrors = 0ULL;
++	return true;
++}
++
++bool
++IOQcomQMP::validateHeaderLocked(void)
++{
++	fMagic     = read32(kIOQcomQmpRegMagic);
++	fVersion   = read32(kIOQcomQmpRegVersion);
++	fFeatures  = read32(kIOQcomQmpRegFeatures);
++	fUcoreSize = read32(kIOQcomQmpRegUcoreMboxSize);
++	fUcoreOff  = read32(kIOQcomQmpRegUcoreMboxOff);
++	fMcoreSize = read32(kIOQcomQmpRegMcoreMboxSize);
++	fMcoreOff  = read32(kIOQcomQmpRegMcoreMboxOff);
++
++	if (fMagic != kIOQcomQmpMagic || fVersion != kIOQcomQmpVersion1) {
++		return false;
++	}
++	if (fMcoreSize < kIOQcomQmpMinMboxSize ||
++	    fMcoreOff < kIOQcomQmpHeaderSize ||
++	    (fMcoreOff & 3u) != 0u ||
++	    (fMcoreSize & 3u) != 0u ||
++	    (uint64_t)fMcoreOff > fRegSize ||
++	    (uint64_t)fMcoreSize > fRegSize - (uint64_t)fMcoreOff) {
++		return false;
++	}
++	if (fUcoreSize != 0u) {
++		if (fUcoreOff < kIOQcomQmpHeaderSize ||
++		    (fUcoreOff & 3u) != 0u ||
++		    (uint64_t)fUcoreOff > fRegSize ||
++		    (uint64_t)fUcoreSize > fRegSize - (uint64_t)fUcoreOff) {
++			return false;
++		}
++	}
++	return true;
++}
++
++void
++IOQcomQMP::setupInterrupts(bool wantIrq)
++{
++	if (!wantIrq || !fProvider || !fProvider->propertyExists("IOInterruptSpecifiers")) {
++		return;
++	}
++	IOReturn rc = fProvider->registerInterrupt(0, this,
++	    (IOInterruptAction)&IOQcomQMP::interruptHandler, NULL);
++	if (rc != kIOReturnSuccess) {
++		SWEET_LOG_WARN("SWEET QMP: planID=H2 phase=irq result=%d intid=%u detail=register-failed\n",
++		    rc, kIOQcomQmpIntId);
++		return;
++	}
++	fIrqRegistered = true;
++
++	rc = fProvider->enableInterrupt(0);
++	if (rc != kIOReturnSuccess) {
++		(void)fProvider->unregisterInterrupt(0);
++		fIrqRegistered = false;
++		SWEET_LOG_WARN("SWEET QMP: planID=H2 phase=irq result=%d intid=%u detail=enable-failed\n",
++		    rc, kIOQcomQmpIntId);
++		return;
++	}
++	__atomic_store_n(&fIrqEnabled, true, __ATOMIC_RELEASE);
++}
++
++void
++IOQcomQMP::teardownInterrupts(void)
++{
++	__atomic_store_n(&fIrqEnabled, false, __ATOMIC_RELEASE);
++	if (fIrqRegistered && fProvider) {
++		(void)fProvider->disableInterrupt(0);
++		(void)fProvider->unregisterInterrupt(0);
++		fIrqRegistered = false;
++	}
++}
++
++void
++IOQcomQMP::handshakeTrampoline(thread_call_param_t p0, thread_call_param_t p1)
++{
++	(void)p1;
++	IOQcomQMP *self = (IOQcomQMP *)p0;
++	if (self && !__atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE)) {
++		(void)self->openChannel(kIOQcomQmpDefaultTimeoutMs);
++	}
++}
++
++bool
++IOQcomQMP::apcsMatchedHandler(void *ctx, IOQcomAPCS *apcs)
++{
++	IOQcomQMP *self = (IOQcomQMP *)ctx;
++	if (!self || !apcs) return true;
++	self->attachApcsAndScheduleHandshake(apcs);
++	return false; /* one-shot match */
++}
++
++void
++IOQcomQMP::attachApcsAndScheduleHandshake(IOQcomAPCS *apcs)
++{
++	if (!apcs || !fLock) return;
++	bool shouldSchedule = false;
++	IOLockLock(fLock);
++	if (!fStopping && !fApcs) {
++		apcs->retain();
++		fApcs = apcs;
++		shouldSchedule = (fMode >= 2u && fState != kIOQcomQmpChannelConnected && fHandshakeCall != NULL);
++	}
++	IOLockUnlock(fLock);
++
++	if (shouldSchedule) {
++		/* Defer blocking LIAM v1 handshake off shared IOKit matching thread. */
++		thread_call_enter(fHandshakeCall);
++	}
++}
++
++bool
++IOQcomQMP::start(IOService *provider)
++{
++	if (!provider || !IOService::start(provider)) return false;
++	fSuperStarted = true;
++
++	uint32_t abi = 0u;
++	if (!qmpReadU32Prop(provider, "sweet,qmp-abi", &abi) || abi != kIOQcomQmpAbiVersion) {
++		SWEET_LOG_ERROR("SWEET QMP: planID=H2 phase=start result=%d detail=invalid-abi\n",
++		    kIOReturnBadArgument);
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	/* sweetqmp=0 disable, 1 read-only probe (0 writes), 2 full LIAM v1 handshake (default). */
++	uint32_t mode = 2u;
++	(void)PE_parse_boot_argn("sweetqmp", &mode, sizeof(mode));
++	fMode = mode;
++	if (mode == 0u) {
++		SWEET_LOG_INFO("SWEET QMP: planID=H2 phase=start result=0 detail=boot-arg-disabled writes=0\n");
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	uint64_t basePa = 0ULL, regSize = 0ULL;
++	if (!qmpReadReg0(provider, &basePa, &regSize) || regSize < 0x100u) {
++		SWEET_LOG_ERROR("SWEET QMP: planID=H2 phase=start result=%d detail=invalid-reg\n",
++		    kIOReturnBadArgument);
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	uint32_t dbBit = kIOQcomQmpDefaultDoorbellBit;
++	(void)qmpReadU32Prop(provider, "sweet,qmp-doorbell-bit", &dbBit);
++	if (dbBit >= kIOQcomApcsMaxBits) {
++		SWEET_LOG_ERROR("SWEET QMP: planID=H2 phase=start result=%d detail=invalid-db-bit bit=%u\n",
++		    kIOReturnBadArgument, dbBit);
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	fLock = IOLockAlloc();
++	fIrqLock = IOSimpleLockAlloc();
++	fHandshakeCall = thread_call_allocate(&IOQcomQMP::handshakeTrampoline,
++	    (thread_call_param_t)this);
++	if (!fLock || !fIrqLock || !fHandshakeCall) {
++		releaseResources();
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	if (sSlot.isOwned()) {
++		SWEET_LOG_WARN("SWEET QMP: planID=H2 phase=start result=%d detail=already-owned\n",
++		    kIOReturnBusy);
++		releaseResources();
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	IOMemoryMap *map = provider->mapDeviceMemoryWithIndex(0);
++	if (!map || !map->getVirtualAddress()) {
++		if (map) map->release();
++		SWEET_LOG_ERROR("SWEET QMP: planID=H2 phase=start result=%d detail=map-failed pa=%#llx\n",
++		    kIOReturnNoMemory, (unsigned long long)basePa);
++		releaseResources();
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	provider->retain();
++	fProvider    = provider;
++	fMap         = map;
++	fBasePa      = basePa;
++	fRegSize     = regSize;
++	fBase        = (vm_offset_t)map->getVirtualAddress();
++	fDoorbellBit = dbBit;
++
++	IOLockLock(fLock);
++	bool hdrOk = validateHeaderLocked();
++	uint32_t uLink    = hdrOk ? read32(kIOQcomQmpRegUcoreLink) : 0u;
++	uint32_t uLinkAck = hdrOk ? read32(kIOQcomQmpRegUcoreLinkAck) : 0u;
++	uint32_t uCh      = hdrOk ? read32(kIOQcomQmpRegUcoreCh) : 0u;
++	uint32_t mLink    = hdrOk ? read32(kIOQcomQmpRegMcoreLink) : 0u;
++	uint32_t mLinkAck = hdrOk ? read32(kIOQcomQmpRegMcoreLinkAck) : 0u;
++	uint32_t mCh      = hdrOk ? read32(kIOQcomQmpRegMcoreCh) : 0u;
++	uint32_t mChAck   = hdrOk ? read32(kIOQcomQmpRegMcoreChAck) : 0u;
++	if (!hdrOk) {
++		IOLockUnlock(fLock);
++		SWEET_LOG_ERROR(
++		    "SWEET QMP: planID=H2 phase=start result=%d base=%#llx magic=%#x ver=%u mbox=%#x/%u detail=bad-header\n",
++		    kIOReturnUnsupported, (unsigned long long)fBasePa,
++		    fMagic, fVersion, fMcoreOff, fMcoreSize);
++		releaseResources();
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++	fReady = true;
++	IOLockUnlock(fLock);
++
++	uint32_t irqArg = 1u;
++	(void)PE_parse_boot_argn("sweetqmpirq", &irqArg, sizeof(irqArg));
++	setupInterrupts(irqArg != 0u);
++
++	if (!sSlot.publish(this)) {
++		shutdown();
++		SWEET_LOG_WARN("SWEET QMP: planID=H2 phase=start result=%d detail=already-owned\n",
++		    kIOReturnBusy);
++		releaseResources();
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	SWEET_LOG_INFO(
++	    "SWEET QMP: planID=H2 phase=probe result=0 base=%#llx magic=%#x ver=%u feat=%#x ubox=%#x/%u mbox=%#x/%u u=(%#x,%#x,%#x) m=(%#x,%#x,%#x,%#x) irq=%u\n",
++	    (unsigned long long)fBasePa, fMagic, fVersion, fFeatures,
++	    fUcoreOff, fUcoreSize, fMcoreOff, fMcoreSize,
++	    uLink, uLinkAck, uCh, mLink, mLinkAck, mCh, mChAck,
++	    __atomic_load_n(&fIrqEnabled, __ATOMIC_ACQUIRE) ? 1u : 0u);
++
++	if (fMode >= 2u) {
++		IOQcomAPCS *apcs = IOQcomAPCS::copyController();
++		if (apcs) {
++			attachApcsAndScheduleHandshake(apcs);
++			apcs->release();
++		} else {
++			fApcsNotifier = IOQcomAPCS::watchController(
++			    &IOQcomQMP::apcsMatchedHandler, this);
++		}
++	}
++
++	setProperty("SweetQmpABI", (unsigned long long)kIOQcomQmpAbiVersion, 32);
++	setProperty("SweetQmpVersion", (unsigned long long)fVersion, 32);
++	registerService();
++	return true;
++}
++
++IOReturn
++IOQcomQMP::openChannel(uint32_t timeoutMs)
++{
++	if (!fLock) return kIOReturnNotReady;
++	if (timeoutMs == 0u) timeoutMs = kIOQcomQmpDefaultTimeoutMs;
++
++	/*
++	 * IOQcomQMP can publish a couple milliseconds before IOQcomAPCS::start()
++	 * registers its singleton during parallel IOKit boot matching. Wait
++	 * outside fLock so early consumers (such as IOQcomGpuCC) do not fail
++	 * with apcs-ring-failed and disable GPU bring-up.
++	 */
++	if (!fApcs) {
++		IOQcomAPCS *apcs = IOQcomAPCS::copyController();
++		if (!apcs) {
++			apcs = IOQcomAPCS::waitForController((uint64_t)timeoutMs * 1000000ULL);
++		}
++		if (apcs) {
++			apcs->release();
++		}
++	}
++
++	IOLockLock(fLock);
++	if (!fReady || fStopping || !fBase) {
++		IOLockUnlock(fLock);
++		return kIOReturnNotReady;
++	}
++	if (fState == kIOQcomQmpChannelConnected) {
++		IOLockUnlock(fLock);
++		return kIOReturnSuccess;
++	}
++
++	/* Detect channel already opened by bootloader or previous handshake (0 writes). */
++	if (read32(kIOQcomQmpRegMcoreLink) == kIOQcomQmpStateUp &&
++	    read32(kIOQcomQmpRegMcoreLinkAck) == kIOQcomQmpStateUp &&
++	    read32(kIOQcomQmpRegMcoreCh) == kIOQcomQmpStateUp &&
++	    read32(kIOQcomQmpRegMcoreChAck) == kIOQcomQmpStateUp &&
++	    read32(kIOQcomQmpRegUcoreCh) == kIOQcomQmpStateUp &&
++	    read32(kIOQcomQmpRegUcoreChAck) == kIOQcomQmpStateUp) {
++		fState = kIOQcomQmpChannelConnected;
++		fAlreadyOpen = true;
++		IOLockUnlock(fLock);
++		SWEET_LOG_INFO(
++		    "SWEET QMP: planID=H2 phase=handshake result=0 state=open already=1 intid=%u irq-en=%u tx-rings=0 rx-irqs=%llu\n",
++		    kIOQcomQmpIntId, __atomic_load_n(&fIrqEnabled, __ATOMIC_ACQUIRE) ? 1u : 0u,
++		    (unsigned long long)__atomic_load_n(&fRxIrqs, __ATOMIC_RELAXED));
++		return kIOReturnSuccess;
++	}
++
++	/* Verify AOP (ucore) has brought its link side up. */
++	uint32_t uLink = read32(kIOQcomQmpRegUcoreLink);
++	if (uLink != kIOQcomQmpStateUp) {
++		IOLockUnlock(fLock);
++		SWEET_LOG_WARN(
++		    "SWEET QMP: planID=H2 phase=handshake result=%d detail=ucore-link-down ulink=%#x\n",
++		    kIOReturnNotReady, uLink);
++		return kIOReturnNotReady;
++	}
++
++	/* Step 1: Link negotiation (ack ucore link, raise mcore link, ring AOP). */
++	if (read32(kIOQcomQmpRegMcoreLink) != kIOQcomQmpStateUp ||
++	    read32(kIOQcomQmpRegMcoreLinkAck) != kIOQcomQmpStateUp) {
++		write32(kIOQcomQmpRegUcoreLinkAck, uLink);
++		write32(kIOQcomQmpRegMcoreLinkAck, kIOQcomQmpStateDown);
++		write32(kIOQcomQmpRegMcoreCh, kIOQcomQmpStateDown);
++		write32(kIOQcomQmpRegMcoreChAck, kIOQcomQmpStateDown);
++		write32(kIOQcomQmpRegMcoreLink, kIOQcomQmpStateUp);
++		(void)read32(kIOQcomQmpRegMcoreLink);
++		fState = kIOQcomQmpLinkNegotiation;
++
++		IOReturn ringRc = ringRemote();
++		if (ringRc != kIOReturnSuccess) {
++			write32(kIOQcomQmpRegMcoreLink, kIOQcomQmpStateDown);
++			fState = kIOQcomQmpLinkDisconnected;
++			IOLockUnlock(fLock);
++			SWEET_LOG_ERROR("SWEET QMP: planID=H2 phase=handshake result=%d detail=apcs-ring-failed\n",
++			    ringRc);
++			return ringRc;
++		}
++		if (!waitForWordEq(kIOQcomQmpRegMcoreLinkAck, kIOQcomQmpStateUp, timeoutMs)) {
++			write32(kIOQcomQmpRegMcoreLink, kIOQcomQmpStateDown);
++			(void)ringRemote();
++			fState = kIOQcomQmpLinkDisconnected;
++			IOLockUnlock(fLock);
++			SWEET_LOG_ERROR(
++			    "SWEET QMP: planID=H2 phase=handshake result=%d detail=link-ack-timeout tx-rings=%llu rx-irqs=%llu\n",
++			    kIOReturnTimeout,
++			    (unsigned long long)__atomic_load_n(&fTxRings, __ATOMIC_RELAXED),
++			    (unsigned long long)__atomic_load_n(&fRxIrqs, __ATOMIC_RELAXED));
++			return kIOReturnTimeout;
++		}
++	}
++	fState = kIOQcomQmpLinkConnected;
++
++	/* Step 2: Channel open (raise mcore ch, wait ucore ch UP, ack ucore ch, wait mcore ch ack). */
++	write32(kIOQcomQmpRegMcoreCh, kIOQcomQmpStateUp);
++	(void)read32(kIOQcomQmpRegMcoreCh);
++	fState = kIOQcomQmpLocalConnecting;
++
++	IOReturn ringRc = ringRemote();
++	if (ringRc != kIOReturnSuccess) {
++		write32(kIOQcomQmpRegMcoreCh, kIOQcomQmpStateDown);
++		write32(kIOQcomQmpRegMcoreLink, kIOQcomQmpStateDown);
++		fState = kIOQcomQmpLinkDisconnected;
++		IOLockUnlock(fLock);
++		return ringRc;
++	}
++
++	if (!waitForWordEq(kIOQcomQmpRegUcoreCh, kIOQcomQmpStateUp, timeoutMs)) {
++		write32(kIOQcomQmpRegMcoreCh, kIOQcomQmpStateDown);
++		write32(kIOQcomQmpRegMcoreLink, kIOQcomQmpStateDown);
++		(void)ringRemote();
++		fState = kIOQcomQmpLinkDisconnected;
++		IOLockUnlock(fLock);
++		SWEET_LOG_ERROR(
++		    "SWEET QMP: planID=H2 phase=handshake result=%d detail=ucore-ch-timeout tx-rings=%llu rx-irqs=%llu\n",
++		    kIOReturnTimeout,
++		    (unsigned long long)__atomic_load_n(&fTxRings, __ATOMIC_RELAXED),
++		    (unsigned long long)__atomic_load_n(&fRxIrqs, __ATOMIC_RELAXED));
++		return kIOReturnTimeout;
++	}
++
++	write32(kIOQcomQmpRegUcoreChAck, kIOQcomQmpStateUp);
++	(void)read32(kIOQcomQmpRegUcoreChAck);
++	(void)ringRemote();
++
++	if (!waitForWordEq(kIOQcomQmpRegMcoreChAck, kIOQcomQmpStateUp, timeoutMs)) {
++		write32(kIOQcomQmpRegMcoreCh, kIOQcomQmpStateDown);
++		write32(kIOQcomQmpRegMcoreLink, kIOQcomQmpStateDown);
++		(void)ringRemote();
++		fState = kIOQcomQmpLinkDisconnected;
++		IOLockUnlock(fLock);
++		SWEET_LOG_ERROR(
++		    "SWEET QMP: planID=H2 phase=handshake result=%d detail=mcore-ch-ack-timeout tx-rings=%llu rx-irqs=%llu\n",
++		    kIOReturnTimeout,
++		    (unsigned long long)__atomic_load_n(&fTxRings, __ATOMIC_RELAXED),
++		    (unsigned long long)__atomic_load_n(&fRxIrqs, __ATOMIC_RELAXED));
++		return kIOReturnTimeout;
++	}
++
++	fState = kIOQcomQmpChannelConnected;
++	uint64_t rings  = __atomic_load_n(&fTxRings, __ATOMIC_RELAXED);
++	uint64_t irqs   = __atomic_load_n(&fRxIrqs, __ATOMIC_RELAXED);
++	uint64_t wakes  = __atomic_load_n(&fIrqWakeups, __ATOMIC_RELAXED);
++	uint64_t polls  = __atomic_load_n(&fPollRechecks, __ATOMIC_RELAXED);
++	IOLockUnlock(fLock);
++
++	SWEET_LOG_INFO(
++	    "SWEET QMP: planID=H2 phase=handshake result=0 state=open already=0 intid=%u irq-en=%u tx-rings=%llu rx-irqs=%llu wakes=%llu polls=%llu\n",
++	    kIOQcomQmpIntId, __atomic_load_n(&fIrqEnabled, __ATOMIC_ACQUIRE) ? 1u : 0u,
++	    (unsigned long long)rings, (unsigned long long)irqs,
++	    (unsigned long long)wakes, (unsigned long long)polls);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOQcomQMP::sendPacket(const void *data, uint32_t len, uint32_t timeoutMs)
++{
++	if (!data || len == 0u || (len & 3u) != 0u) return kIOReturnBadArgument;
++	if (!fLock) return kIOReturnNotReady;
++	if (timeoutMs == 0u) timeoutMs = kIOQcomQmpDefaultTimeoutMs;
++
++	IOLockLock(fLock);
++	if (!fReady || fStopping || !fBase || fState != kIOQcomQmpChannelConnected) {
++		IOLockUnlock(fLock);
++		return kIOReturnNotReady;
++	}
++	if (len > kIOQcomQmpMaxPayloadBytes ||
++	    (uint64_t)len + sizeof(uint32_t) > (uint64_t)fMcoreSize) {
++		IOLockUnlock(fLock);
++		return kIOReturnBadArgument;
++	}
++	/* AOP clears the leading length word back to 0 when it finishes consuming. */
++	if (read32(fMcoreOff) != 0u) {
++		fTxBusyErrors++;
++		IOLockUnlock(fLock);
++		return kIOReturnBusy;
++	}
++
++	const uint8_t *src = (const uint8_t *)data;
++	uint32_t words = len / sizeof(uint32_t);
++	for (uint32_t i = 0u; i < words; ++i) {
++		uint32_t w = 0u;
++		memcpy(&w, src + i * sizeof(uint32_t), sizeof(uint32_t));
++		write32(fMcoreOff + 4u + i * 4u, w);
++	}
++	write32(fMcoreOff, len);
++	/* Read back length word to ensure posted write is visible in MSGRAM. */
++	(void)read32(fMcoreOff);
++
++	IOReturn ringRc = ringRemote();
++	if (ringRc != kIOReturnSuccess) {
++		write32(fMcoreOff, 0u);
++		IOLockUnlock(fLock);
++		return ringRc;
++	}
++
++	if (!waitForWordEq(fMcoreOff, 0u, timeoutMs)) {
++		write32(fMcoreOff, 0u);
++		fTxTimeouts++;
++		IOLockUnlock(fLock);
++		return kIOReturnTimeout;
++	}
++
++	fTxMsgs++;
++	IOLockUnlock(fLock);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOQcomQMP::sendText(const char *text, uint32_t timeoutMs)
++{
++	if (!text) return kIOReturnBadArgument;
++	size_t rawLen = strlen(text);
++	if (rawLen == 0u || rawLen >= kIOQcomQmpMaxPayloadBytes) {
++		return kIOReturnBadArgument;
++	}
++	/* Zero-padded 4-byte-aligned payload including terminating NUL. */
++	uint32_t alignedLen = (uint32_t)((rawLen + 4u) & ~3u);
++	if (alignedLen > kIOQcomQmpMaxPayloadBytes) {
++		return kIOReturnBadArgument;
++	}
++	uint8_t buf[kIOQcomQmpMaxPayloadBytes];
++	memset(buf, 0, sizeof(buf));
++	memcpy(buf, text, rawLen);
++	return sendPacket(buf, alignedLen, timeoutMs);
++}
++
++IOReturn
++IOQcomQMP::copySnapshot(IOQcomQmpSnapshot *out)
++{
++	if (!out) return kIOReturnBadArgument;
++	memset(out, 0, sizeof(*out));
++	if (!fLock) return kIOReturnNotReady;
++
++	IOLockLock(fLock);
++	out->ready        = fReady && !fStopping;
++	out->irqEnabled   = __atomic_load_n(&fIrqEnabled, __ATOMIC_ACQUIRE);
++	out->alreadyOpen  = fAlreadyOpen;
++	out->state        = fState;
++	out->basePa       = fBasePa;
++	out->regSize      = fRegSize;
++	out->magic        = fMagic;
++	out->version      = fVersion;
++	out->features     = fFeatures;
++	out->ucoreOff     = fUcoreOff;
++	out->ucoreSize    = fUcoreSize;
++	out->mcoreOff     = fMcoreOff;
++	out->mcoreSize    = fMcoreSize;
++	out->doorbellBit  = fDoorbellBit;
++	out->txRings      = __atomic_load_n(&fTxRings, __ATOMIC_RELAXED);
++	out->rxIrqs       = __atomic_load_n(&fRxIrqs, __ATOMIC_RELAXED);
++	out->irqWakeups   = __atomic_load_n(&fIrqWakeups, __ATOMIC_RELAXED);
++	out->pollRechecks = __atomic_load_n(&fPollRechecks, __ATOMIC_RELAXED);
++	out->txMsgs       = fTxMsgs;
++	out->txTimeouts   = fTxTimeouts;
++	out->txBusyErrors = fTxBusyErrors;
++	IOLockUnlock(fLock);
++	return kIOReturnSuccess;
++}
++
++void
++IOQcomQMP::shutdown(void)
++{
++	sSlot.unpublish(this);
++	if (fLock) {
++		IOLockLock(fLock);
++		fStopping = true;
++		fReady = false;
++		IOLockUnlock(fLock);
++	}
++	if (fIrqLock) {
++		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fIrqLock);
++		fIrqEpoch++;
++		thread_wakeup((event_t)&fIrqWaitChan);
++		IOSimpleLockUnlockEnableInterrupt(fIrqLock, saved);
++	}
++	teardownInterrupts();
++	if (fApcsNotifier) {
++		fApcsNotifier->remove();
++		fApcsNotifier = NULL;
++	}
++	if (fHandshakeCall) {
++		thread_call_cancel_wait(fHandshakeCall);
++	}
++}
++
++void
++IOQcomQMP::releaseResources(void)
++{
++	teardownInterrupts();
++	if (fApcsNotifier) {
++		fApcsNotifier->remove();
++		fApcsNotifier = NULL;
++	}
++	if (fHandshakeCall) {
++		thread_call_cancel_wait(fHandshakeCall);
++		thread_call_free(fHandshakeCall);
++		fHandshakeCall = NULL;
++	}
++	if (fApcs) {
++		fApcs->release();
++		fApcs = NULL;
++	}
++	if (fMap) {
++		fMap->release();
++		fMap = NULL;
++	}
++	fBase = 0;
++	if (fProvider) {
++		fProvider->release();
++		fProvider = NULL;
++	}
++	if (fIrqLock) {
++		IOSimpleLockFree(fIrqLock);
++		fIrqLock = NULL;
++	}
++	if (fLock) {
++		IOLockFree(fLock);
++		fLock = NULL;
++	}
++}
++
++bool
++IOQcomQMP::willTerminate(IOService *provider, IOOptionBits options)
++{
++	shutdown();
++	return IOService::willTerminate(provider, options);
++}
++
++void
++IOQcomQMP::stop(IOService *provider)
++{
++	shutdown();
++	releaseResources();
++	if (fSuperStarted) {
++		fSuperStarted = false;
++		IOService::stop(provider);
++	}
++}
++
++void
++IOQcomQMP::free(void)
++{
++	shutdown();
++	releaseResources();
++	IOService::free();
++}
++
++#endif /* ARM64_BOARD_CONFIG_MH2LM */
+diff --git a/iokit/Kernel/arm/IOQcomQMP.h b/iokit/Kernel/arm/IOQcomQMP.h
+new file mode 100644
+index 0000000..b017cfb
+--- /dev/null
++++ b/iokit/Kernel/arm/IOQcomQMP.h
+@@ -0,0 +1,199 @@
++/*
++ * Qualcomm SM8150 AOP QMP (Qualcomm Messaging Protocol) Mailbox IOService (H2b).
++ *
++ * ADT-matched singleton (/arm-io/aop-qmp, "qcom,sm8150-qmp-aop"):
++ *   - MSGRAM 0x0c300000 / 0x1000 (strictly 32-bit aligned MMIO access).
++ *   - Outbound doorbell via IOQcomAPCS bit 0 (0x17c0000C, no polling: uses
++ *     addMatchingNotification if APCS publishes after QMP).
++ *   - Inbound IRQ on GIC SPI 389 (INTID 421, edge-rising).
++ *   - LIAM (0x4d41494c) v1 link + channel open state machine, with already-open
++ *     detection, boot-arg modes (sweetqmp=0 disable, 1 read-only, 2 full open),
++ *     and production sendText()/sendPacket() for Track P PIL image/rail msgs.
++ */
++#ifndef IOQCOM_QMP_H
++#define IOQCOM_QMP_H
++
++#include <stdint.h>
++#include <stdbool.h>
++#include <stddef.h>
++
++#ifdef __cplusplus
++#if defined(ARM64_BOARD_CONFIG_MH2LM)
++
++#include <IOKit/IOService.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <kern/thread_call.h>
++#include "IOQcomAPCS.h"
++
++enum : uint32_t {
++	kIOQcomQmpAbiVersion          = 1u,
++	kIOQcomQmpIntId               = 421u, /* SM8150 GIC_SPI 389 (32 + 389) */
++	kIOQcomQmpDefaultDoorbellBit  = kIOQcomApcsBitAopQmp, /* bit 0 */
++
++	/* LIAM v1 MSGRAM header offsets (msm_qmp.c struct mbox_desc). */
++	kIOQcomQmpRegMagic            = 0x00u,
++	kIOQcomQmpRegVersion          = 0x04u,
++	kIOQcomQmpRegFeatures         = 0x08u,
++	kIOQcomQmpRegUcoreLink        = 0x0cu,
++	kIOQcomQmpRegUcoreLinkAck     = 0x10u,
++	kIOQcomQmpRegUcoreCh          = 0x14u,
++	kIOQcomQmpRegUcoreChAck       = 0x18u,
++	kIOQcomQmpRegUcoreMboxSize    = 0x1cu,
++	kIOQcomQmpRegUcoreMboxOff     = 0x20u,
++	kIOQcomQmpRegMcoreLink        = 0x24u,
++	kIOQcomQmpRegMcoreLinkAck     = 0x28u,
++	kIOQcomQmpRegMcoreCh          = 0x2cu,
++	kIOQcomQmpRegMcoreChAck       = 0x30u,
++	kIOQcomQmpRegMcoreMboxSize    = 0x34u,
++	kIOQcomQmpRegMcoreMboxOff     = 0x38u,
++	kIOQcomQmpHeaderSize          = 0x3cu,
++
++	/* Protocol constants. */
++	kIOQcomQmpMagic               = 0x4d41494cu, /* "LIAM" LE / 'MAIL' */
++	kIOQcomQmpVersion1            = 1u,
++	kIOQcomQmpStateUp             = 0x0000ffffu,
++	kIOQcomQmpStateDown           = 0xffff0000u,
++	kIOQcomQmpMinMboxSize         = 68u,         /* 4B len + >= 64B payload */
++	kIOQcomQmpMaxPayloadBytes     = 96u,         /* SM8150 AOP MSGRAM max */
++	kIOQcomQmpDefaultTimeoutMs    = 1000u,
++};
++
++enum IOQcomQmpState : uint32_t {
++	kIOQcomQmpLinkDisconnected = 0u,
++	kIOQcomQmpLinkNegotiation  = 1u,
++	kIOQcomQmpLinkConnected    = 2u,
++	kIOQcomQmpLocalConnecting  = 3u,
++	kIOQcomQmpChannelConnected = 4u,
++};
++
++struct IOQcomQmpSnapshot {
++	bool           ready;
++	bool           irqEnabled;
++	bool           alreadyOpen;
++	IOQcomQmpState state;
++	uint64_t       basePa;
++	uint64_t       regSize;
++	uint32_t       magic;
++	uint32_t       version;
++	uint32_t       features;
++	uint32_t       ucoreOff;
++	uint32_t       ucoreSize;
++	uint32_t       mcoreOff;
++	uint32_t       mcoreSize;
++	uint32_t       doorbellBit;
++	uint64_t       txRings;
++	uint64_t       rxIrqs;
++	uint64_t       irqWakeups;
++	uint64_t       pollRechecks;
++	uint64_t       txMsgs;
++	uint64_t       txTimeouts;
++	uint64_t       txBusyErrors;
++};
++
++class IONotifier;
++class IOQcomQMP;
++
++typedef bool (*IOQcomQmpReadyCallback)(void *ctx, IOQcomQMP *ctrl);
++
++template <typename T>
++struct IOQcomSingletonSlot;
++
++class IOQcomQMP : public IOService
++{
++	OSDeclareDefaultStructors(IOQcomQMP)
++
++public:
++	static IOQcomQMP  *copyController(void);
++	static IONotifier *watchController(IOQcomQmpReadyCallback cb, void *ctx);
++	static IOQcomQMP  *waitForController(uint64_t timeoutNs = 5000000000ULL);
++
++	bool init(OSDictionary *dictionary = NULL) override;
++	bool start(IOService *provider) override;
++	bool willTerminate(IOService *provider, IOOptionBits options) override;
++	void stop(IOService *provider) override;
++	void free(void) override;
++
++	/* Open LIAM v1 link + channel (idempotent; detects already-open). */
++	IOReturn openChannel(uint32_t timeoutMs = kIOQcomQmpDefaultTimeoutMs);
++
++	/* Send a 4-byte-aligned binary/JSON packet and wait for AOP to consume (len==0). */
++	IOReturn sendPacket(const void *data, uint32_t len,
++	    uint32_t timeoutMs = kIOQcomQmpDefaultTimeoutMs);
++
++	/* Convenience wrapper: pads NUL-terminated ASCII text to 4B alignment and sends. */
++	IOReturn sendText(const char *text,
++	    uint32_t timeoutMs = kIOQcomQmpDefaultTimeoutMs);
++
++	IOReturn copySnapshot(IOQcomQmpSnapshot *out);
++
++	/* Virtual hooks for host unit & mutation testing. */
++	virtual uint32_t read32(uint32_t off) const;
++	virtual void     write32(uint32_t off, uint32_t val) const;
++	virtual IOReturn ringRemote(void);
++	virtual bool     waitForWordEq(uint32_t off, uint32_t expected, uint32_t timeoutMs);
++
++	/* Exposed for host tests to simulate INTID 421 arrival cleanly. */
++	void handlePrimaryInterrupt(void);
++
++protected:
++	static void interruptHandler(OSObject *target, void *refCon,
++	    IOService *nub, int source);
++	static bool apcsMatchedHandler(void *ctx, IOQcomAPCS *apcs);
++	static void handshakeTrampoline(thread_call_param_t p0, thread_call_param_t p1);
++
++	bool     validateHeaderLocked(void);
++	void     setupInterrupts(bool wantIrq);
++	void     teardownInterrupts(void);
++	void     attachApcsAndScheduleHandshake(IOQcomAPCS *apcs);
++	void     shutdown(void);
++	void     releaseResources(void);
++
++	IOLock         *fLock;
++	IOSimpleLock   *fIrqLock;
++	IOService      *fProvider;
++	IOMemoryMap    *fMap;
++	IOQcomAPCS     *fApcs;
++	IONotifier     *fApcsNotifier;
++	thread_call_t   fHandshakeCall;
++
++	uint64_t        fBasePa;
++	uint64_t        fRegSize;
++	vm_offset_t     fBase;
++	uint32_t        fDoorbellBit;
++	uint32_t        fMode;
++
++	uint32_t        fMagic;
++	uint32_t        fVersion;
++	uint32_t        fFeatures;
++	uint32_t        fUcoreOff;
++	uint32_t        fUcoreSize;
++	uint32_t        fMcoreOff;
++	uint32_t        fMcoreSize;
++
++	IOQcomQmpState  fState;
++	bool            fReady;
++	bool            fStopping;
++	bool            fSuperStarted;
++	bool            fIrqRegistered;
++	bool            fIrqEnabled;
++	bool            fAlreadyOpen;
++
++	uint32_t        fIrqWaitChan;
++	uint64_t        fIrqEpoch;
++	uint64_t        fTxRings;
++	uint64_t        fRxIrqs;
++	uint64_t        fIrqWakeups;
++	uint64_t        fPollRechecks;
++	uint64_t        fTxMsgs;
++	uint64_t        fTxTimeouts;
++	uint64_t        fTxBusyErrors;
++
++private:
++	static IOQcomSingletonSlot<IOQcomQMP> sSlot;
++};
++
++#endif /* ARM64_BOARD_CONFIG_MH2LM */
++#endif /* __cplusplus */
++
++#endif /* IOQCOM_QMP_H */
+diff --git a/iokit/Kernel/arm/IOQcomSCM.cpp b/iokit/Kernel/arm/IOQcomSCM.cpp
+new file mode 100644
+index 0000000..0697d64
+--- /dev/null
++++ b/iokit/Kernel/arm/IOQcomSCM.cpp
+@@ -0,0 +1,678 @@
++/*
++ * Qualcomm SM8150 TrustZone SCM (Secure Channel Manager) IOService (H0).
++ */
++#include "IOQcomSCM.h"
++
++#if defined(ARM64_BOARD_CONFIG_MH2LM)
++
++#include "IOQcomServiceReady.h"
++#include <IOKit/IOLib.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <libkern/c++/OSData.h>
++#include <pexpert/pexpert.h>
++#include <string.h>
++#define SWEET_LOG_SINK IOLog
++#include "../../../bsd/dev/sweet_log_level.h"
++
++extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
++
++namespace {
++
++/* Layout inside the 4 KiB contiguous DMA page (all regions 64B cacheline aligned). */
++constexpr uint32_t kScmDmaPageSize     = 4096u;
++constexpr uint32_t kScmExtArgsOff      = 0x000u; /* 7 x uint64_t = 56 B */
++constexpr uint32_t kScmAssignMemOff    = 0x100u; /* struct { u64 addr; u64 size; } */
++constexpr uint32_t kScmAssignSrcOff    = 0x200u; /* up to 32 x uint32_t = 128 B */
++constexpr uint32_t kScmAssignDstOff    = 0x300u; /* up to 16 x { u32 vmid; u32 perm; u64 ctx; u32 ctx_sz; } */
++constexpr uint32_t kScmMaxAssignDst    = 8u;
++
++struct ScmMemProtRegion {
++	uint64_t addr;
++	uint64_t size;
++};
++
++struct ScmMemProtDest {
++	uint32_t vmid;
++	uint32_t perm;
++	uint64_t ctx;
++	uint32_t ctxSize;
++	uint32_t unused;
++};
++static_assert(sizeof(ScmMemProtRegion) == 16u, "ScmMemProtRegion size mismatch");
++static_assert(sizeof(ScmMemProtDest) == 24u, "ScmMemProtDest size mismatch");
++
++static inline uint32_t
++scmFnId(uint32_t svc, uint32_t cmd)
++{
++	return ((svc & 0xffu) << 8) | (cmd & 0xffu);
++}
++
++static inline void
++scmBarrier(void)
++{
++#if defined(__aarch64__)
++	__asm__ volatile("dsb sy" ::: "memory");
++#else
++	__atomic_thread_fence(__ATOMIC_SEQ_CST);
++#endif
++}
++
++static bool
++scmReadU32Prop(IOService *provider, const char *key, uint32_t *out)
++{
++	if (!provider || !key || !out) return false;
++	OSData *d = OSDynamicCast(OSData, provider->getProperty(key));
++	if (!d || d->getLength() < sizeof(uint32_t) || !d->getBytesNoCopy()) return false;
++	memcpy(out, d->getBytesNoCopy(), sizeof(uint32_t));
++	return true;
++}
++
++
++} /* namespace */
++
++OSDefineMetaClassAndStructors(IOQcomSCM, IOService);
++IOQcomSingletonSlot<IOQcomSCM> IOQcomSCM::sSlot = { NULL, NULL };
++
++IOQcomSCM *
++IOQcomSCM::copyController(void)
++{
++	return sSlot.copy();
++}
++
++IONotifier *
++IOQcomSCM::watchController(IOQcomScmReadyCallback cb, void *ctx)
++{
++	return ioQcomWatchService<IOQcomSCM>("IOQcomSCM", cb, ctx);
++}
++
++IOQcomSCM *
++IOQcomSCM::waitForController(uint64_t timeoutNs)
++{
++	return ioQcomWaitForService<IOQcomSCM>("IOQcomSCM", sSlot, timeoutNs);
++}
++
++void
++IOQcomSCM::rawSmc(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3,
++    uint64_t x4, uint64_t x5, uint64_t x6, IOQcomScmRes *resOut, uint64_t *a6Out)
++{
++#if defined(__aarch64__)
++	register uint64_t r0 __asm__("x0") = x0;
++	register uint64_t r1 __asm__("x1") = x1;
++	register uint64_t r2 __asm__("x2") = x2;
++	register uint64_t r3 __asm__("x3") = x3;
++	register uint64_t r4 __asm__("x4") = x4;
++	register uint64_t r5 __asm__("x5") = x5;
++	register uint64_t r6 __asm__("x6") = x6;
++	register uint64_t r7 __asm__("x7") = 0ULL;
++	__asm__ volatile("smc #0"
++	    : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "+r"(r4), "+r"(r5), "+r"(r6), "+r"(r7)
++	    :
++	    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	if (resOut) {
++		resOut->a0 = r0;
++		resOut->a1 = r1;
++		resOut->a2 = r2;
++		resOut->a3 = r3;
++	}
++	if (a6Out) {
++		*a6Out = r6;
++	}
++#else
++	(void)x0; (void)x1; (void)x2; (void)x3; (void)x4; (void)x5; (void)x6;
++	if (resOut) {
++		resOut->a0 = (uint64_t)kIOQcomScmErrOpNotSupp;
++		resOut->a1 = 0ULL;
++		resOut->a2 = 0ULL;
++		resOut->a3 = 0ULL;
++	}
++	if (a6Out) *a6Out = 0ULL;
++#endif
++}
++
++IOReturn
++IOQcomSCM::remapScmError(int64_t scmErr)
++{
++	switch (scmErr) {
++	case kIOQcomScmOk:          return kIOReturnSuccess;
++	case kIOQcomScmErrGeneric:  return kIOReturnIOError;
++	case kIOQcomScmErrInvalArg:
++	case kIOQcomScmErrInvalAddr:return kIOReturnBadArgument;
++	case kIOQcomScmErrOpNotSupp:return kIOReturnUnsupported;
++	case kIOQcomScmErrNoMem:    return kIOReturnNoMemory;
++	case kIOQcomScmErrV2Ebusy:  return kIOReturnBusy;
++	default:                    return kIOReturnError;
++	}
++}
++
++bool
++IOQcomSCM::init(OSDictionary *dictionary)
++{
++	if (!IOService::init(dictionary)) return false;
++	fLock = NULL;
++	fAssignLock = NULL;
++	fProvider = NULL;
++	fDmaMem = NULL;
++	fDmaVa = 0;
++	fDmaPa = 0ULL;
++	fReady = false;
++	fStopping = false;
++	fSuperStarted = false;
++	fSmc64 = false;
++	fAvailMask = 0u;
++	fPasMask = 0u;
++	fCallCount = 0ULL;
++	fInterruptedCount = 0ULL;
++	fEbusyCount = 0ULL;
++	fIndirectCount = 0ULL;
++	fErrorCount = 0ULL;
++	return true;
++}
++
++bool
++IOQcomSCM::probeConventionLocked(void)
++{
++	uint32_t fn = scmFnId(kIOQcomScmSvcInfo, kIOQcomScmCmdIsCallAvail);
++	uint64_t cmd = (uint64_t)(kIOQcomScmSmc64FastPrefix | fn);
++	uint64_t queryFn = (uint64_t)(kIOQcomScmSmc64StdPrefix | fn);
++	uint64_t arginfo = (uint64_t)IOQcomScmMakeArgInfo(1u);
++	IOQcomScmRes res;
++	memset(&res, 0, sizeof(res));
++	uint64_t a6 = 0ULL;
++	rawSmc(cmd, arginfo, queryFn, 0ULL, 0ULL, 0ULL, 0ULL, &res, &a6);
++	fCallCount++;
++	if (res.a0 == 0ULL && res.a1 != 0ULL) {
++		fSmc64 = true;
++		return true;
++	}
++	fSmc64 = false;
++	return false;
++}
++
++bool
++IOQcomSCM::start(IOService *provider)
++{
++	if (!provider || !IOService::start(provider)) return false;
++	fSuperStarted = true;
++
++	uint32_t abi = 0u;
++	if (!scmReadU32Prop(provider, "sweet,scm-abi", &abi) || abi != kIOQcomScmAbiVersion) {
++		SWEET_LOG_ERROR("SWEET SCM: planID=H0 phase=start result=%d detail=invalid-abi\n",
++		    kIOReturnBadArgument);
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	uint32_t enabled = 1u;
++	(void)PE_parse_boot_argn("sweetscm", &enabled, sizeof(enabled));
++	if (enabled == 0u) {
++		SWEET_LOG_INFO("SWEET SCM: planID=H0 phase=start result=0 detail=boot-arg-disabled writes=0\n");
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	fLock = IOLockAlloc();
++	fAssignLock = IOLockAlloc();
++	if (!fLock || !fAssignLock) {
++		releaseResources();
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	if (sSlot.isOwned()) {
++		SWEET_LOG_WARN("SWEET SCM: planID=H0 phase=start result=%d detail=already-owned\n",
++		    kIOReturnBusy);
++		releaseResources();
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	/* Allocate 4 KiB physically contiguous buffer (<4 GiB safe for TZ) for >4 args & assignMem. */
++	IOBufferMemoryDescriptor *bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++	    kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone,
++	    (mach_vm_size_t)kScmDmaPageSize, 0xffffffffULL);
++	if (!bmd || !bmd->getBytesNoCopy() || bmd->getLength() < kScmDmaPageSize ||
++	    bmd->prepare(kIODirectionInOut) != kIOReturnSuccess) {
++		if (bmd) bmd->release();
++		SWEET_LOG_ERROR("SWEET SCM: planID=H0 phase=start result=%d detail=dma-alloc-failed\n",
++		    kIOReturnNoMemory);
++		releaseResources();
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++	IOByteCount segLen = 0u;
++	IOPhysicalAddress segPa = bmd->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
++	if (!segPa || segLen < kScmDmaPageSize || (segPa & 0x3full) != 0ULL) {
++		bmd->complete(kIODirectionInOut);
++		bmd->release();
++		releaseResources();
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	fDmaMem = bmd;
++	fDmaVa  = (vm_offset_t)bmd->getBytesNoCopy();
++	fDmaPa  = (uint64_t)segPa;
++	memset((void *)fDmaVa, 0, kScmDmaPageSize);
++
++	provider->retain();
++	fProvider = provider;
++
++	IOLockLock(fLock);
++	fReady = true;
++	(void)probeConventionLocked();
++	IOLockUnlock(fLock);
++
++	/* Purely read-only TZ capability probe (zero state mutation). */
++	runReadOnlyBootProbe();
++
++	if (!sSlot.publish(this)) {
++		IOLockLock(fLock);
++		fReady = false;
++		IOLockUnlock(fLock);
++		SWEET_LOG_WARN("SWEET SCM: planID=H0 phase=start result=%d detail=already-owned\n",
++		    kIOReturnBusy);
++		releaseResources();
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	setProperty("SweetScmABI", (unsigned long long)kIOQcomScmAbiVersion, 32);
++	setProperty("SweetScm64", fSmc64 ? kOSBooleanTrue : kOSBooleanFalse);
++	registerService();
++	return true;
++}
++
++void
++IOQcomSCM::runReadOnlyBootProbe(void)
++{
++	static const struct { uint32_t svc; uint32_t cmd; } kCalls[6] = {
++		{ kIOQcomScmSvcPil, kIOQcomScmCmdPasInitImage },
++		{ kIOQcomScmSvcPil, kIOQcomScmCmdPasMemSetup },
++		{ kIOQcomScmSvcPil, kIOQcomScmCmdPasAuthAndReset },
++		{ kIOQcomScmSvcPil, kIOQcomScmCmdPasShutdown },
++		{ kIOQcomScmSvcPil, kIOQcomScmCmdPasIsSupported },
++		{ kIOQcomScmSvcMp,  kIOQcomScmCmdAssignMem },
++	};
++	uint32_t availMask = 0u;
++	for (uint32_t i = 0u; i < 6u; ++i) {
++		bool avail = false;
++		if (isCallAvailable(kCalls[i].svc, kCalls[i].cmd, &avail) == kIOReturnSuccess && avail) {
++			availMask |= (1u << i);
++		}
++	}
++
++	static const uint32_t kPasIds[7] = {
++		kIOQcomPasAdsp, kIOQcomPasMpss, kIOQcomPasVenus,
++		kIOQcomPasSlpi, kIOQcomPasZap,  kIOQcomPasIpa, kIOQcomPasCdsp,
++	};
++	uint32_t pasMask = 0u;
++	unsigned pasOk[7] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u };
++	for (uint32_t i = 0u; i < 7u; ++i) {
++		bool sup = false;
++		if (pasIsSupported(kPasIds[i], &sup) == kIOReturnSuccess && sup) {
++			pasMask |= (1u << i);
++			pasOk[i] = 1u;
++		}
++	}
++
++	IOLockLock(fLock);
++	fAvailMask = availMask;
++	fPasMask   = pasMask;
++	IOLockUnlock(fLock);
++
++	SWEET_LOG_INFO(
++	    "SWEET SCM: planID=H0 phase=probe result=0 smc64=%u avail=%#x pas=%#x(a=%u m=%u v=%u s=%u z=%u i=%u c=%u) dma=%#llx writes=0\n",
++	    fSmc64 ? 1u : 0u, availMask, pasMask,
++	    pasOk[0], pasOk[1], pasOk[2], pasOk[3], pasOk[4], pasOk[5], pasOk[6],
++	    (unsigned long long)fDmaPa);
++}
++
++IOReturn
++IOQcomSCM::call(uint32_t svcId, uint32_t cmdId, const IOQcomScmDesc *desc,
++    IOQcomScmRes *resOut)
++{
++	if (!desc || !resOut) return kIOReturnBadArgument;
++	memset(resOut, 0, sizeof(*resOut));
++
++	uint32_t arglen = desc->arginfo & 0xfu;
++	if (arglen > kIOQcomScmMaxArgs) return kIOReturnBadArgument;
++	if (!fLock) return kIOReturnNotReady;
++
++	uint32_t fn = scmFnId(svcId, cmdId);
++	uint32_t ebusyRetries = 0u;
++	IOQcomScmRes res;
++	memset(&res, 0, sizeof(res));
++
++	for (;;) {
++		IOLockLock(fLock);
++		if (!fReady || fStopping || !fDmaVa) {
++			IOLockUnlock(fLock);
++			return kIOReturnNotReady;
++		}
++
++		uint64_t x5 = desc->args[kIOQcomScmFirstExtArg];
++		if (arglen > kIOQcomScmRegArgs) {
++			if (fSmc64) {
++				uint64_t *ext64 = (uint64_t *)(fDmaVa + kScmExtArgsOff);
++				for (uint32_t i = 0u; i < kIOQcomScmExtArgs; ++i) {
++					ext64[i] = desc->args[i + kIOQcomScmFirstExtArg];
++				}
++			} else {
++				uint32_t *ext32 = (uint32_t *)(fDmaVa + kScmExtArgsOff);
++				for (uint32_t i = 0u; i < kIOQcomScmExtArgs; ++i) {
++					ext32[i] = (uint32_t)desc->args[i + kIOQcomScmFirstExtArg];
++				}
++			}
++			FlushPoC_DcacheRegion(fDmaVa + kScmExtArgsOff, kIOQcomScmExtArgs * sizeof(uint64_t));
++			scmBarrier();
++			x5 = fDmaPa + kScmExtArgsOff;
++			fIndirectCount++;
++		}
++
++		uint64_t cmd = (uint64_t)((fSmc64 ? kIOQcomScmSmc64StdPrefix : kIOQcomScmSmc32StdPrefix) | fn);
++		uint64_t sessionA6 = 0ULL;
++		/* Match Linux qcom_scm-64.c / LG SM8150 scm.c: ALWAYS resume an
++		 * interrupted SMC with its TZ session handle (x6) until TZ finishes.
++		 * Aborting mid-session leaves TZ holding internal PAS/crypto locks. */
++		do {
++			rawSmc(cmd, (uint64_t)desc->arginfo, desc->args[0], desc->args[1],
++			    desc->args[2], x5, sessionA6, &res, &sessionA6);
++			fCallCount++;
++			if ((int64_t)res.a0 == kIOQcomScmInterrupted) {
++				fInterruptedCount++;
++				cmd = (uint64_t)kIOQcomScmInterrupted;
++			}
++		} while ((int64_t)res.a0 == kIOQcomScmInterrupted);
++
++		if ((int64_t)res.a0 == kIOQcomScmErrV2Ebusy) {
++			fEbusyCount++;
++		}
++		bool retryBusy = ((int64_t)res.a0 == kIOQcomScmErrV2Ebusy &&
++		                  ebusyRetries++ < kIOQcomScmEbusyMaxRetry);
++		if (!retryBusy && (int64_t)res.a0 < 0) {
++			fErrorCount++;
++		}
++		IOLockUnlock(fLock);
++
++		if (!retryBusy) break;
++		IOSleep(kIOQcomScmEbusyWaitMs);
++	}
++
++	*resOut = res;
++	if ((int64_t)res.a0 < 0) {
++		return remapScmError((int64_t)res.a0);
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOQcomSCM::isCallAvailable(uint32_t svcId, uint32_t cmdId, bool *availOut)
++{
++	if (!availOut) return kIOReturnBadArgument;
++	*availOut = false;
++
++	IOQcomScmDesc desc;
++	memset(&desc, 0, sizeof(desc));
++	desc.arginfo = IOQcomScmMakeArgInfo(1u, kIOQcomScmArgVal);
++	desc.args[0] = (uint64_t)(scmFnId(svcId, cmdId) |
++	    (kIOQcomScmOwnerSip << kIOQcomScmOwnerSipShift));
++
++	IOQcomScmRes res;
++	IOReturn rc = call(kIOQcomScmSvcInfo, kIOQcomScmCmdIsCallAvail, &desc, &res);
++	if (rc != kIOReturnSuccess) return rc;
++	*availOut = (res.a1 != 0ULL);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOQcomSCM::pasIsSupported(uint32_t pasId, bool *supportedOut)
++{
++	if (!supportedOut) return kIOReturnBadArgument;
++	*supportedOut = false;
++
++	IOQcomScmDesc desc;
++	memset(&desc, 0, sizeof(desc));
++	desc.arginfo = IOQcomScmMakeArgInfo(1u, kIOQcomScmArgVal);
++	desc.args[0] = (uint64_t)pasId;
++
++	IOQcomScmRes res;
++	IOReturn rc = call(kIOQcomScmSvcPil, kIOQcomScmCmdPasIsSupported, &desc, &res);
++	if (rc != kIOReturnSuccess) return rc;
++	*supportedOut = (res.a1 != 0ULL);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOQcomSCM::pasInitImage(uint32_t pasId, uint64_t metadataPhys)
++{
++	if (metadataPhys == 0ULL) return kIOReturnBadArgument;
++	IOQcomScmDesc desc;
++	memset(&desc, 0, sizeof(desc));
++	desc.arginfo = IOQcomScmMakeArgInfo(2u, kIOQcomScmArgVal, kIOQcomScmArgRw);
++	desc.args[0] = (uint64_t)pasId;
++	desc.args[1] = metadataPhys;
++
++	IOQcomScmRes res;
++	IOReturn rc = call(kIOQcomScmSvcPil, kIOQcomScmCmdPasInitImage, &desc, &res);
++	if (rc != kIOReturnSuccess) return rc;
++	return (res.a1 == 0ULL) ? kIOReturnSuccess : remapScmError((int64_t)res.a1);
++}
++
++IOReturn
++IOQcomSCM::pasMemSetup(uint32_t pasId, uint64_t addr, uint64_t size)
++{
++	if (addr == 0ULL || size == 0ULL) return kIOReturnBadArgument;
++	IOQcomScmDesc desc;
++	memset(&desc, 0, sizeof(desc));
++	desc.arginfo = IOQcomScmMakeArgInfo(3u, kIOQcomScmArgVal, kIOQcomScmArgVal, kIOQcomScmArgVal);
++	desc.args[0] = (uint64_t)pasId;
++	desc.args[1] = addr;
++	desc.args[2] = size;
++
++	IOQcomScmRes res;
++	IOReturn rc = call(kIOQcomScmSvcPil, kIOQcomScmCmdPasMemSetup, &desc, &res);
++	if (rc != kIOReturnSuccess) return rc;
++	return (res.a1 == 0ULL) ? kIOReturnSuccess : remapScmError((int64_t)res.a1);
++}
++
++IOReturn
++IOQcomSCM::pasAuthAndReset(uint32_t pasId)
++{
++	IOQcomScmDesc desc;
++	memset(&desc, 0, sizeof(desc));
++	desc.arginfo = IOQcomScmMakeArgInfo(1u, kIOQcomScmArgVal);
++	desc.args[0] = (uint64_t)pasId;
++
++	IOQcomScmRes res;
++	IOReturn rc = call(kIOQcomScmSvcPil, kIOQcomScmCmdPasAuthAndReset, &desc, &res);
++	if (rc != kIOReturnSuccess) return rc;
++	return (res.a1 == 0ULL) ? kIOReturnSuccess : remapScmError((int64_t)res.a1);
++}
++
++IOReturn
++IOQcomSCM::pasShutdown(uint32_t pasId)
++{
++	IOQcomScmDesc desc;
++	memset(&desc, 0, sizeof(desc));
++	desc.arginfo = IOQcomScmMakeArgInfo(1u, kIOQcomScmArgVal);
++	desc.args[0] = (uint64_t)pasId;
++
++	IOQcomScmRes res;
++	IOReturn rc = call(kIOQcomScmSvcPil, kIOQcomScmCmdPasShutdown, &desc, &res);
++	if (rc != kIOReturnSuccess) return rc;
++	return (res.a1 == 0ULL) ? kIOReturnSuccess : remapScmError((int64_t)res.a1);
++}
++
++IOReturn
++IOQcomSCM::pasMssReset(bool reset)
++{
++	IOQcomScmDesc desc;
++	memset(&desc, 0, sizeof(desc));
++	desc.arginfo = IOQcomScmMakeArgInfo(2u, kIOQcomScmArgVal, kIOQcomScmArgVal);
++	desc.args[0] = reset ? 1ULL : 0ULL;
++	desc.args[1] = 0ULL;
++
++	IOQcomScmRes res;
++	IOReturn rc = call(kIOQcomScmSvcPil, kIOQcomScmCmdPasMssReset, &desc, &res);
++	if (rc != kIOReturnSuccess) return rc;
++	return (res.a1 == 0ULL) ? kIOReturnSuccess : remapScmError((int64_t)res.a1);
++}
++
++IOReturn
++IOQcomSCM::assignMem(uint64_t memPhys, uint64_t memSize, uint32_t srcVmMask,
++    const IOQcomScmVmPerm *dstVms, uint32_t dstCount)
++{
++	if (memPhys == 0ULL || memSize == 0ULL || srcVmMask == 0u ||
++	    !dstVms || dstCount == 0u || dstCount > kScmMaxAssignDst) {
++		return kIOReturnBadArgument;
++	}
++	if (!fLock || !fAssignLock) return kIOReturnNotReady;
++
++	/* Hold fAssignLock across preparation + call() so assignMem sub-buffers stay exclusive. */
++	IOLockLock(fAssignLock);
++	IOLockLock(fLock);
++	if (!fReady || fStopping || !fDmaVa) {
++		IOLockUnlock(fLock);
++		IOLockUnlock(fAssignLock);
++		return kIOReturnNotReady;
++	}
++
++	ScmMemProtRegion *reg = (ScmMemProtRegion *)(fDmaVa + kScmAssignMemOff);
++	reg->addr = memPhys;
++	reg->size = memSize;
++
++	uint32_t *srcList = (uint32_t *)(fDmaVa + kScmAssignSrcOff);
++	uint32_t srcCount = 0u;
++	uint32_t mask = srcVmMask;
++	while (mask != 0u) {
++		uint32_t bit = (uint32_t)__builtin_ctz(mask);
++		srcList[srcCount++] = bit;
++		mask &= ~(1u << bit);
++	}
++
++	ScmMemProtDest *dstList = (ScmMemProtDest *)(fDmaVa + kScmAssignDstOff);
++	for (uint32_t i = 0u; i < dstCount; ++i) {
++		dstList[i].vmid    = dstVms[i].vmid;
++		dstList[i].perm    = dstVms[i].perm;
++		dstList[i].ctx     = 0ULL;
++		dstList[i].ctxSize = 0u;
++		dstList[i].unused  = 0u;
++	}
++
++	FlushPoC_DcacheRegion(fDmaVa + kScmAssignMemOff,
++	    (kScmAssignDstOff - kScmAssignMemOff) + dstCount * sizeof(ScmMemProtDest));
++	scmBarrier();
++
++	IOQcomScmDesc desc;
++	memset(&desc, 0, sizeof(desc));
++	desc.arginfo = IOQcomScmMakeArgInfo(7u,
++	    kIOQcomScmArgRo, kIOQcomScmArgVal,
++	    kIOQcomScmArgRo, kIOQcomScmArgVal,
++	    kIOQcomScmArgRo, kIOQcomScmArgVal,
++	    kIOQcomScmArgVal);
++	desc.args[0] = fDmaPa + kScmAssignMemOff;
++	desc.args[1] = sizeof(ScmMemProtRegion);
++	desc.args[2] = fDmaPa + kScmAssignSrcOff;
++	desc.args[3] = (uint64_t)srcCount * sizeof(uint32_t);
++	desc.args[4] = fDmaPa + kScmAssignDstOff;
++	desc.args[5] = (uint64_t)dstCount * sizeof(ScmMemProtDest);
++	desc.args[6] = 0ULL;
++	IOLockUnlock(fLock);
++
++	IOQcomScmRes res;
++	IOReturn rc = call(kIOQcomScmSvcMp, kIOQcomScmCmdAssignMem, &desc, &res);
++	IOLockUnlock(fAssignLock);
++	if (rc != kIOReturnSuccess) return rc;
++	return (res.a1 == 0ULL) ? kIOReturnSuccess : remapScmError((int64_t)res.a1);
++}
++
++IOReturn
++IOQcomSCM::copySnapshot(IOQcomScmSnapshot *out)
++{
++	if (!out) return kIOReturnBadArgument;
++	memset(out, 0, sizeof(*out));
++	if (!fLock) return kIOReturnNotReady;
++	IOLockLock(fLock);
++	out->ready            = fReady && !fStopping;
++	out->smc64            = fSmc64;
++	out->availMask        = fAvailMask;
++	out->pasMask          = fPasMask;
++	out->callCount        = fCallCount;
++	out->interruptedCount = fInterruptedCount;
++	out->ebusyCount       = fEbusyCount;
++	out->indirectCount    = fIndirectCount;
++	out->errorCount       = fErrorCount;
++	IOLockUnlock(fLock);
++	return kIOReturnSuccess;
++}
++
++void
++IOQcomSCM::shutdown(void)
++{
++	sSlot.unpublish(this);
++	if (fLock) {
++		IOLockLock(fLock);
++		fStopping = true;
++		fReady = false;
++		IOLockUnlock(fLock);
++	}
++}
++
++void
++IOQcomSCM::releaseResources(void)
++{
++	if (fDmaMem) {
++		fDmaMem->complete(kIODirectionInOut);
++		fDmaMem->release();
++		fDmaMem = NULL;
++	}
++	fDmaVa = 0;
++	fDmaPa = 0ULL;
++	if (fProvider) {
++		fProvider->release();
++		fProvider = NULL;
++	}
++	if (fAssignLock) {
++		IOLockFree(fAssignLock);
++		fAssignLock = NULL;
++	}
++	if (fLock) {
++		IOLockFree(fLock);
++		fLock = NULL;
++	}
++}
++
++bool
++IOQcomSCM::willTerminate(IOService *provider, IOOptionBits options)
++{
++	shutdown();
++	return IOService::willTerminate(provider, options);
++}
++
++void
++IOQcomSCM::stop(IOService *provider)
++{
++	shutdown();
++	releaseResources();
++	if (fSuperStarted) {
++		fSuperStarted = false;
++		IOService::stop(provider);
++	}
++}
++
++void
++IOQcomSCM::free(void)
++{
++	shutdown();
++	releaseResources();
++	IOService::free();
++}
++
++#endif /* ARM64_BOARD_CONFIG_MH2LM */
+diff --git a/iokit/Kernel/arm/IOQcomSCM.h b/iokit/Kernel/arm/IOQcomSCM.h
+new file mode 100644
+index 0000000..32689c7
+--- /dev/null
++++ b/iokit/Kernel/arm/IOQcomSCM.h
+@@ -0,0 +1,218 @@
++/*
++ * Qualcomm SM8150 TrustZone SCM (Secure Channel Manager) IOService (H0).
++ *
++ * ADT-matched singleton (/arm-io/qcom-scm, "qcom,sm8150-scm"):
++ *   - ARM SMCCC Qualcomm SiP SMC64 calling convention (0x42000000 STD,
++ *     0xC2000000 FAST probe), x6 session retry on SCM_INTERRUPTED (1),
++ *     backoff retry on SCM_V2_EBUSY (-12), and 4 KiB contiguous DMA buffer
++ *     with FlushPoC_DcacheRegion + dsb sy for >4 indirect arguments.
++ *   - Production API for Track P (IOQcomPIL) & memory protection:
++ *       isCallAvailable, pasIsSupported, pasInitImage, pasMemSetup,
++ *       pasAuthAndReset, pasShutdown, pasMssReset, assignMem.
++ *   - Strictly read-only probe at start() (zero TZ state mutation).
++ */
++#ifndef IOQCOM_SCM_H
++#define IOQCOM_SCM_H
++
++#include <stdint.h>
++#include <stdbool.h>
++#include <stddef.h>
++
++#ifdef __cplusplus
++#if defined(ARM64_BOARD_CONFIG_MH2LM)
++
++#include <IOKit/IOService.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <mach/vm_param.h>
++
++enum : uint32_t {
++	kIOQcomScmAbiVersion         = 1u,
++
++	/* ARM SMCCC Qualcomm SiP prefixes. */
++	kIOQcomScmSmc64StdPrefix     = 0x42000000u,
++	kIOQcomScmSmc64FastPrefix    = 0xc2000000u,
++	kIOQcomScmSmc32StdPrefix     = 0x02000000u,
++	kIOQcomScmOwnerSipShift      = 24u,
++	kIOQcomScmOwnerSip           = 2u,
++
++	/* Argument types (2 bits per arg, starting at bit 4). */
++	kIOQcomScmArgVal             = 0u,
++	kIOQcomScmArgRo              = 1u,
++	kIOQcomScmArgRw              = 2u,
++	kIOQcomScmArgBufVal          = 3u,
++
++	/* Limits matching Qualcomm SCM v2 / Linux qcom_scm-64.c / LG SM8150 scm.c.
++	 * Note: QCOM_SCM_INTERRUPTED (1) MUST always be resumed with session a6
++	 * until TZ completes (never aborted mid-session). */
++	kIOQcomScmMaxArgs            = 10u,
++	kIOQcomScmRegArgs            = 4u,
++	kIOQcomScmExtArgs            = 7u,
++	kIOQcomScmFirstExtArg        = 3u,
++	kIOQcomScmEbusyMaxRetry      = 67u,
++	kIOQcomScmEbusyWaitMs        = 30u,
++
++	/* Service & Command IDs (verified against LG SM8150 qcom_scm.h). */
++	kIOQcomScmSvcBoot            = 0x01u,
++	kIOQcomScmCmdSetRemoteState  = 0x0au,
++
++	kIOQcomScmSvcPil             = 0x02u,
++	kIOQcomScmCmdPasInitImage    = 0x01u,
++	kIOQcomScmCmdPasMemSetup     = 0x02u,
++	kIOQcomScmCmdPasAuthAndReset = 0x05u,
++	kIOQcomScmCmdPasShutdown     = 0x06u,
++	kIOQcomScmCmdPasIsSupported  = 0x07u,
++	kIOQcomScmCmdPasMssReset     = 0x0au,
++
++	kIOQcomScmSvcInfo            = 0x06u,
++	kIOQcomScmCmdIsCallAvail     = 0x01u,
++
++	kIOQcomScmSvcMp              = 0x0cu,
++	kIOQcomScmCmdRestoreSecCfg   = 0x02u,
++	kIOQcomScmCmdAssignMem       = 0x16u,
++
++	/* Standard SM8150 PAS peripheral IDs. */
++	kIOQcomPasAdsp               = 1u,
++	kIOQcomPasMpss               = 4u,
++	kIOQcomPasVenus              = 9u,
++	kIOQcomPasSlpi               = 12u,
++	kIOQcomPasZap                = 13u,
++	kIOQcomPasIpa                = 15u,
++	kIOQcomPasCdsp               = 18u,
++
++	/* Qualcomm VMIDs & permissions for assignMem(). */
++	kIOQcomVmHlos                = 3u,
++	kIOQcomVmMssMsa              = 15u,
++	kIOQcomVmWlan                = 24u,  /* QCOM_SCM_VMID_WLAN (0x18) */
++	kIOQcomVmWlanCe              = 25u,  /* QCOM_SCM_VMID_WLAN_CE (0x19) */
++	kIOQcomPermExec              = 0x1u,
++	kIOQcomPermWrite             = 0x2u,
++	kIOQcomPermRead              = 0x4u,
++	kIOQcomPermRw                = (kIOQcomPermRead | kIOQcomPermWrite),
++	kIOQcomPermRwx               = (kIOQcomPermRead | kIOQcomPermWrite | kIOQcomPermExec),
++};
++
++enum : int64_t {
++	kIOQcomScmInterrupted        = 1,
++	kIOQcomScmOk                 = 0,
++	kIOQcomScmErrGeneric         = -1,
++	kIOQcomScmErrInvalArg        = -2,
++	kIOQcomScmErrInvalAddr       = -3,
++	kIOQcomScmErrOpNotSupp       = -4,
++	kIOQcomScmErrNoMem           = -5,
++	kIOQcomScmErrV2Ebusy         = -12,
++};
++
++struct IOQcomScmDesc {
++	uint32_t arginfo;
++	uint64_t args[kIOQcomScmMaxArgs];
++};
++
++struct IOQcomScmRes {
++	uint64_t a0;
++	uint64_t a1;
++	uint64_t a2;
++	uint64_t a3;
++};
++
++struct IOQcomScmVmPerm {
++	uint32_t vmid;
++	uint32_t perm;
++};
++
++struct IOQcomScmSnapshot {
++	bool     ready;
++	bool     smc64;
++	uint32_t availMask;
++	uint32_t pasMask;
++	uint64_t callCount;
++	uint64_t interruptedCount;
++	uint64_t ebusyCount;
++	uint64_t indirectCount;
++	uint64_t errorCount;
++};
++
++static inline uint32_t
++IOQcomScmMakeArgInfo(uint32_t nargs,
++    uint32_t t0 = 0u, uint32_t t1 = 0u, uint32_t t2 = 0u, uint32_t t3 = 0u,
++    uint32_t t4 = 0u, uint32_t t5 = 0u, uint32_t t6 = 0u, uint32_t t7 = 0u,
++    uint32_t t8 = 0u, uint32_t t9 = 0u)
++{
++	return (nargs & 0xfu) |
++	       ((t0 & 0x3u) << 4)  | ((t1 & 0x3u) << 6)  |
++	       ((t2 & 0x3u) << 8)  | ((t3 & 0x3u) << 10) |
++	       ((t4 & 0x3u) << 12) | ((t5 & 0x3u) << 14) |
++	       ((t6 & 0x3u) << 16) | ((t7 & 0x3u) << 18) |
++	       ((t8 & 0x3u) << 20) | ((t9 & 0x3u) << 22);
++}
++
++class IONotifier;
++class IOQcomSCM;
++
++typedef bool (*IOQcomScmReadyCallback)(void *ctx, IOQcomSCM *ctrl);
++
++template <typename T>
++struct IOQcomSingletonSlot;
++
++class IOQcomSCM : public IOService {
++	OSDeclareDefaultStructors(IOQcomSCM);
++
++public:
++	bool init(OSDictionary *dictionary = NULL) APPLE_KEXT_OVERRIDE;
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	bool willTerminate(IOService *provider, IOOptionBits options) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++
++	static IOQcomSCM  *copyController(void);
++	static IONotifier *watchController(IOQcomScmReadyCallback cb, void *ctx);
++	static IOQcomSCM  *waitForController(uint64_t timeoutNs = 5000000000ULL);
++
++	IOReturn call(uint32_t svcId, uint32_t cmdId, const IOQcomScmDesc *desc,
++	    IOQcomScmRes *resOut);
++
++	IOReturn isCallAvailable(uint32_t svcId, uint32_t cmdId, bool *availOut);
++	IOReturn pasIsSupported(uint32_t pasId, bool *supportedOut);
++	IOReturn pasInitImage(uint32_t pasId, uint64_t metadataPhys);
++	IOReturn pasMemSetup(uint32_t pasId, uint64_t addr, uint64_t size);
++	IOReturn pasAuthAndReset(uint32_t pasId);
++	IOReturn pasShutdown(uint32_t pasId);
++	IOReturn pasMssReset(bool reset);
++	IOReturn assignMem(uint64_t memPhys, uint64_t memSize, uint32_t srcVmMask,
++	    const IOQcomScmVmPerm *dstVms, uint32_t dstCount);
++	IOReturn copySnapshot(IOQcomScmSnapshot *out);
++
++private:
++	IOLock                    *fLock;
++	IOLock                    *fAssignLock;
++	IOService                 *fProvider;
++	IOBufferMemoryDescriptor  *fDmaMem;
++	vm_offset_t                fDmaVa;
++	uint64_t                   fDmaPa;
++
++	bool                       fReady;
++	bool                       fStopping;
++	bool                       fSuperStarted;
++	bool                       fSmc64;
++	uint32_t                   fAvailMask;
++	uint32_t                   fPasMask;
++	uint64_t                   fCallCount;
++	uint64_t                   fInterruptedCount;
++	uint64_t                   fEbusyCount;
++	uint64_t                   fIndirectCount;
++	uint64_t                   fErrorCount;
++
++	static void rawSmc(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3,
++	    uint64_t x4, uint64_t x5, uint64_t x6, IOQcomScmRes *resOut, uint64_t *a6Out);
++	static IOReturn remapScmError(int64_t scmErr);
++	bool     probeConventionLocked(void);
++	void     runReadOnlyBootProbe(void);
++	void     shutdown(void);
++	void     releaseResources(void);
++
++	static IOQcomSingletonSlot<IOQcomSCM> sSlot;
++};
++
++#endif /* ARM64_BOARD_CONFIG_MH2LM */
++#endif /* __cplusplus */
++#endif /* IOQCOM_SCM_H */
+diff --git a/iokit/Kernel/arm/IOQcomSMEM.cpp b/iokit/Kernel/arm/IOQcomSMEM.cpp
+new file mode 100644
+index 0000000..256feb3
+--- /dev/null
++++ b/iokit/Kernel/arm/IOQcomSMEM.cpp
+@@ -0,0 +1,929 @@
++/*
++ * Qualcomm SM8150 SMEM v12 Shared Memory IOService (H1b).
++ */
++#include "IOQcomSMEM.h"
++#include "IOQcomTcsrMutex.h"
++
++#if defined(ARM64_BOARD_CONFIG_MH2LM)
++
++#include "IOQcomServiceReady.h"
++#include <IOKit/IOLib.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <libkern/c++/OSData.h>
++#include <pexpert/pexpert.h>
++#include <vm/memory_types.h>
++#include <string.h>
++#define SWEET_LOG_SINK IOLog
++#include "../../../bsd/dev/sweet_log_level.h"
++
++extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
++extern "C" void ml_io_unmap(vm_offset_t, vm_size_t);
++
++namespace {
++
++struct SmemProcComm {
++	uint32_t command;
++	uint32_t status;
++	uint32_t params[2];
++};
++
++struct SmemGlobalEntry {
++	uint32_t allocated;
++	uint32_t offset;
++	uint32_t size;
++	uint32_t aux_base;
++};
++
++struct SmemHeader {
++	SmemProcComm    proc_comm[4];
++	uint32_t        version[32];
++	uint32_t        initialized;
++	uint32_t        free_offset;
++	uint32_t        available;
++	uint32_t        reserved;
++	SmemGlobalEntry toc[kIOQcomSmemDefaultItems];
++};
++
++struct SmemPtableEntry {
++	uint32_t offset;
++	uint32_t size;
++	uint32_t flags;
++	uint16_t host0;
++	uint16_t host1;
++	uint32_t cacheline;
++	uint32_t reserved[7];
++};
++
++struct SmemPtable {
++	uint8_t         magic[4]; /* "$TOC" */
++	uint32_t        version;
++	uint32_t        num_entries;
++	uint32_t        reserved[5];
++	SmemPtableEntry entry[1];
++};
++
++struct SmemPartitionHeader {
++	uint8_t  magic[4]; /* "$PRT" */
++	uint16_t host0;
++	uint16_t host1;
++	uint32_t size;
++	uint32_t offset_free_uncached;
++	uint32_t offset_free_cached;
++	uint32_t reserved[3];
++};
++
++struct SmemPrivateEntry {
++	uint16_t canary; /* 0xa5a5 */
++	uint16_t item;
++	uint32_t size;   /* includes padding_data */
++	uint16_t padding_data;
++	uint16_t padding_hdr;
++	uint32_t reserved;
++};
++
++struct SmemInfo {
++	uint8_t  magic[4]; /* "SIII" */
++	uint32_t size;
++	uint32_t base_addr;
++	uint32_t reserved;
++	uint16_t num_items;
++	uint16_t pad;
++};
++
++static_assert(sizeof(SmemPtableEntry) == 48u, "SmemPtableEntry size mismatch");
++static_assert(sizeof(SmemPartitionHeader) == 32u, "SmemPartitionHeader size mismatch");
++static_assert(sizeof(SmemPrivateEntry) == 16u, "SmemPrivateEntry size mismatch");
++
++static inline void
++smemWriteBarrier(void)
++{
++#if defined(__aarch64__)
++	__asm__ volatile("dmb oshst" ::: "memory");
++#else
++	__atomic_thread_fence(__ATOMIC_RELEASE);
++#endif
++}
++
++static inline void
++smemReadBarrier(void)
++{
++#if defined(__aarch64__)
++	__asm__ volatile("dmb oshld" ::: "memory");
++#else
++	__atomic_thread_fence(__ATOMIC_ACQUIRE);
++#endif
++}
++
++static inline uint32_t
++alignUpU32(uint32_t val, uint32_t align)
++{
++	if (align <= 1u) return val;
++	uint32_t rem = val % align;
++	return rem ? (val + (align - rem)) : val;
++}
++
++static bool
++smemReadU32Prop(IOService *provider, const char *key, uint32_t *out)
++{
++	if (!provider || !key || !out) return false;
++	OSData *d = OSDynamicCast(OSData, provider->getProperty(key));
++	if (!d || d->getLength() < sizeof(uint32_t) || !d->getBytesNoCopy()) return false;
++	memcpy(out, d->getBytesNoCopy(), sizeof(uint32_t));
++	return true;
++}
++
++static bool
++smemReadReg0(IOService *provider, uint64_t *paOut, uint64_t *sizeOut)
++{
++	if (!provider || !paOut || !sizeOut) return false;
++	IODeviceMemory *mem = provider->getDeviceMemoryWithIndex(0);
++	if (!mem) return false;
++	*paOut   = (uint64_t)mem->getPhysicalAddress();
++	*sizeOut = (uint64_t)mem->getLength();
++	return (*paOut != 0ULL && *sizeOut != 0ULL);
++}
++
++
++} /* namespace */
++
++OSDefineMetaClassAndStructors(IOQcomSMEM, IOService);
++IOQcomSingletonSlot<IOQcomSMEM> IOQcomSMEM::sSlot = { NULL, NULL };
++
++IOQcomSMEM *
++IOQcomSMEM::copyController(void)
++{
++	return sSlot.copy();
++}
++
++IONotifier *
++IOQcomSMEM::watchController(IOQcomSmemReadyCallback cb, void *ctx)
++{
++	return ioQcomWatchService<IOQcomSMEM>("IOQcomSMEM", cb, ctx);
++}
++
++IOQcomSMEM *
++IOQcomSMEM::waitForController(uint64_t timeoutNs)
++{
++	return ioQcomWaitForService<IOQcomSMEM>("IOQcomSMEM", sSlot, timeoutNs);
++}
++
++bool
++IOQcomSMEM::init(OSDictionary *dictionary)
++{
++	if (!IOService::init(dictionary)) return false;
++	fLock = NULL;
++	fProvider = NULL;
++	fTcsr = NULL;
++	fTcsrNotifier = NULL;
++	fBasePa = 0ULL;
++	fRegionSize = 0ULL;
++	fBase = 0;
++	fSblVersion = 0u;
++	fSmemMajor = 0u;
++	fItemCount = kIOQcomSmemDefaultItems;
++	fTocEntries = 0u;
++	fPrivatePartMask = 0u;
++	fPrivatePartCount = 0u;
++	memset(&fGlobalPart, 0, sizeof(fGlobalPart));
++	memset(fPrivateParts, 0, sizeof(fPrivateParts));
++	fSocInfoFound = false;
++	fSocInfoSize = 0u;
++	fGetCount = 0ULL;
++	fAllocCount = 0ULL;
++	fReady = false;
++	fPublished = false;
++	fStopping = false;
++	fSuperStarted = false;
++	return true;
++}
++
++IOReturn
++IOQcomSMEM::parseSmemReadOnlyLocked(void)
++{
++	const uint8_t *base = (const uint8_t *)fBase;
++	const SmemHeader *hdr = (const SmemHeader *)base;
++	smemReadBarrier();
++
++	if (hdr->initialized != 1u || hdr->reserved != 0u) {
++		SWEET_LOG_ERROR("SWEET SMEM: planID=H1 phase=parse result=%d init=%u rsvd=%#x\n",
++		    kIOReturnNotReady, hdr->initialized, hdr->reserved);
++		return kIOReturnNotReady;
++	}
++
++	fSblVersion = hdr->version[kIOQcomSmemSblVerIndex];
++	fSmemMajor  = (fSblVersion >> 16);
++	if (fSmemMajor != kIOQcomSmemVerGlobalPart && fSmemMajor != kIOQcomSmemVerGlobalHeap) {
++		SWEET_LOG_ERROR("SWEET SMEM: planID=H1 phase=parse result=%d ver=%#x\n",
++		    kIOReturnUnsupported, fSblVersion);
++		return kIOReturnUnsupported;
++	}
++
++	/* Locate $TOC 4 KiB from the end of SMEM region. */
++	const uint64_t ptableOff = fRegionSize - kIOQcomSmemPtableTailOff;
++	const SmemPtable *pt = (const SmemPtable *)(base + ptableOff);
++	if (memcmp(pt->magic, "$TOC", 4) != 0) {
++		if (fSmemMajor == kIOQcomSmemVerGlobalPart) {
++			SWEET_LOG_ERROR("SWEET SMEM: planID=H1 phase=parse result=%d detail=bad-toc-magic\n",
++			    kIOReturnIOError);
++			return kIOReturnIOError;
++		}
++		fItemCount = kIOQcomSmemDefaultItems;
++		return kIOReturnSuccess;
++	}
++	if (pt->version != 1u) {
++		SWEET_LOG_ERROR("SWEET SMEM: planID=H1 phase=parse result=%d detail=bad-toc-ver ver=%u\n",
++		    kIOReturnUnsupported, pt->version);
++		return kIOReturnUnsupported;
++	}
++
++	const uint32_t maxTocEntries =
++	    (kIOQcomSmemPtableTailOff - (uint32_t)offsetof(SmemPtable, entry)) /
++	    (uint32_t)sizeof(SmemPtableEntry);
++	if (pt->num_entries > maxTocEntries) {
++		SWEET_LOG_ERROR("SWEET SMEM: planID=H1 phase=parse result=%d detail=toc-overflow n=%u\n",
++		    kIOReturnBadArgument, pt->num_entries);
++		return kIOReturnBadArgument;
++	}
++	fTocEntries = pt->num_entries;
++
++	/* Parse optional SIII dynamic item count immediately after TOC entries. */
++	fItemCount = kIOQcomSmemDefaultItems;
++	uint32_t infoRelOff = (uint32_t)offsetof(SmemPtable, entry) +
++	    pt->num_entries * (uint32_t)sizeof(SmemPtableEntry);
++	if (infoRelOff + (uint32_t)sizeof(SmemInfo) <= kIOQcomSmemPtableTailOff) {
++		const SmemInfo *info = (const SmemInfo *)(base + ptableOff + infoRelOff);
++		if (memcmp(info->magic, "SIII", 4) == 0 && info->num_items > 0u &&
++		    info->num_items <= kIOQcomSmemMaxItems) {
++			fItemCount = info->num_items;
++		}
++	}
++
++	/* Enumerate global partition (0xfffe) and all APPS (host 0) private partitions. */
++	for (uint32_t i = 0u; i < pt->num_entries; ++i) {
++		const SmemPtableEntry &e = pt->entry[i];
++		if (e.offset == 0u || e.size < sizeof(SmemPartitionHeader)) continue;
++		if ((uint64_t)e.offset > fRegionSize || (uint64_t)e.size > fRegionSize - (uint64_t)e.offset) {
++			SWEET_LOG_WARN("SWEET SMEM: planID=H1 phase=parse skip-oob idx=%u off=%#x sz=%#x\n",
++			    i, e.offset, e.size);
++			continue;
++		}
++
++		const SmemPartitionHeader *ph = (const SmemPartitionHeader *)(base + e.offset);
++		bool isGlobal = (e.host0 == kIOQcomSmemGlobalHost && e.host1 == kIOQcomSmemGlobalHost);
++		bool isApps   = (e.host0 == kIOQcomSmemHostApps || e.host1 == kIOQcomSmemHostApps);
++		if (!isGlobal && !isApps) continue;
++
++		if (memcmp(ph->magic, "$PRT", 4) != 0 || ph->size != e.size ||
++		    ph->offset_free_uncached > ph->size || ph->offset_free_cached > ph->size ||
++		    ph->offset_free_uncached > ph->offset_free_cached) {
++			SWEET_LOG_WARN("SWEET SMEM: planID=H1 phase=parse bad-prt idx=%u h=%u:%u\n",
++			    i, (unsigned)e.host0, (unsigned)e.host1);
++			continue;
++		}
++
++		IOQcomSmemPartInfo pi;
++		memset(&pi, 0, sizeof(pi));
++		pi.present      = true;
++		pi.host0        = e.host0;
++		pi.host1        = e.host1;
++		pi.offset       = e.offset;
++		pi.size         = e.size;
++		pi.cacheline    = e.cacheline ? e.cacheline : 8u;
++		pi.freeUncached = ph->offset_free_uncached;
++		pi.freeCached   = ph->offset_free_cached;
++
++		if (isGlobal) {
++			if (ph->host0 == kIOQcomSmemGlobalHost && ph->host1 == kIOQcomSmemGlobalHost) {
++				fGlobalPart = pi;
++			}
++		} else {
++			uint32_t remote = (e.host0 == kIOQcomSmemHostApps) ? e.host1 : e.host0;
++			if (remote < kIOQcomSmemHostCount && !fPrivateParts[remote].present &&
++			    ((ph->host0 == kIOQcomSmemHostApps && ph->host1 == remote) ||
++			     (ph->host1 == kIOQcomSmemHostApps && ph->host0 == remote))) {
++				fPrivateParts[remote] = pi;
++				fPrivatePartMask |= (1u << remote);
++				fPrivatePartCount++;
++			}
++		}
++	}
++
++	if (fSmemMajor == kIOQcomSmemVerGlobalPart && !fGlobalPart.present) {
++		SWEET_LOG_ERROR("SWEET SMEM: planID=H1 phase=parse result=%d detail=missing-global-prt\n",
++		    kIOReturnNotFound);
++		return kIOReturnNotFound;
++	}
++	return kIOReturnSuccess;
++}
++
++bool
++IOQcomSMEM::start(IOService *provider)
++{
++	if (!provider || !IOService::start(provider)) return false;
++	fSuperStarted = true;
++
++	uint32_t abi = 0u;
++	if (!smemReadU32Prop(provider, "sweet,smem-abi", &abi) || abi != kIOQcomSmemAbiVersion) {
++		SWEET_LOG_ERROR("SWEET SMEM: planID=H1 phase=start result=%d detail=invalid-abi\n",
++		    kIOReturnBadArgument);
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	uint32_t enabled = 1u;
++	(void)PE_parse_boot_argn("sweetsmem", &enabled, sizeof(enabled));
++	if (enabled == 0u) {
++		SWEET_LOG_INFO("SWEET SMEM: planID=H1 phase=start result=0 detail=boot-arg-disabled writes=0\n");
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	uint64_t pa = 0ULL, sz = 0ULL;
++	if (!smemReadReg0(provider, &pa, &sz) || sz < kIOQcomSmemMinRegionSize) {
++		SWEET_LOG_ERROR("SWEET SMEM: planID=H1 phase=start result=%d detail=invalid-reg\n",
++		    kIOReturnBadArgument);
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	fLock = IOLockAlloc();
++	if (!fLock) {
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	if (sSlot.isOwned()) {
++		SWEET_LOG_WARN("SWEET SMEM: planID=H1 phase=start result=%d detail=already-owned\n",
++		    kIOReturnBusy);
++		releaseResources();
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	fBasePa     = pa;
++	fRegionSize = sz;
++	/* Map SMEM with VM_WIMG_WCOMB via ml_io_map_unmappable (never ml_io_map!). */
++	fBase = ml_io_map_unmappable((vm_offset_t)fBasePa, (vm_size_t)fRegionSize, VM_WIMG_WCOMB);
++	if (!fBase) {
++		SWEET_LOG_ERROR("SWEET SMEM: planID=H1 phase=start result=%d detail=map-failed\n",
++		    kIOReturnNoMemory);
++		releaseResources();
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++	provider->retain();
++	fProvider = provider;
++
++	IOLockLock(fLock);
++	IOReturn rc = parseSmemReadOnlyLocked();
++	if (rc == kIOReturnSuccess) {
++		/* Purely read-only probe of SMEM_HW_SW_BUILD_ID (item 137), zero TCSR/SMEM writes. */
++		void *socPtr = NULL;
++		size_t socSz = 0u;
++		IOReturn socRc = fGlobalPart.present
++		    ? getPrivateItemLocked(fGlobalPart, kIOQcomSmemItemSocInfo, &socPtr, &socSz)
++		    : getGlobalHeapItemLocked(kIOQcomSmemItemSocInfo, &socPtr, &socSz);
++		if (socRc == kIOReturnSuccess && socPtr && socSz > 0u) {
++			fSocInfoFound = true;
++			fSocInfoSize  = (uint32_t)socSz;
++		}
++	}
++	IOLockUnlock(fLock);
++
++	if (rc != kIOReturnSuccess) {
++		shutdown();
++		releaseResources();
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	/* Ready-before-publish: bind IOQcomTcsrMutex BEFORE exposing sSlot / registerService().
++	 * If TCSR is not yet published, stay quiet and subscribe asynchronously (zero IOSleep polling). */
++	IOQcomTcsrMutex *tcsr = IOQcomTcsrMutex::copyController();
++	if (tcsr) {
++		IOLockLock(fLock);
++		fTcsr = tcsr;
++		fReady = true;
++		IOLockUnlock(fLock);
++		if (!publishReady()) {
++			shutdown();
++			releaseResources();
++			IOService::stop(provider);
++			fSuperStarted = false;
++			return false;
++		}
++		return true;
++	}
++
++	SWEET_LOG_INFO("SWEET SMEM: planID=H1 phase=wait-tcsr result=0 base=%#llx writes=0\n",
++	    (unsigned long long)fBasePa);
++	IONotifier *notifier = IOQcomTcsrMutex::watchController(&IOQcomSMEM::tcsrMatchedHandler, this);
++	if (notifier) {
++		bool removeNow = false;
++		IOLockLock(fLock);
++		if (fStopping || fPublished) {
++			removeNow = true;
++		} else {
++			fTcsrNotifier = notifier;
++		}
++		IOLockUnlock(fLock);
++		if (removeNow) notifier->remove();
++	}
++	return true;
++}
++
++bool
++IOQcomSMEM::tcsrMatchedHandler(void *ctx, IOQcomTcsrMutex *tcsr)
++{
++	IOQcomSMEM *self = (IOQcomSMEM *)ctx;
++	if (!self || !tcsr || !self->fLock) return true;
++
++	IOLockLock(self->fLock);
++	if (self->fStopping || self->fPublished) {
++		IOLockUnlock(self->fLock);
++		return false;
++	}
++	if (!self->fTcsr) {
++		tcsr->retain();
++		self->fTcsr = tcsr;
++	}
++	self->fReady = true;
++	IOLockUnlock(self->fLock);
++
++	(void)self->publishReady();
++	return false;
++}
++
++bool
++IOQcomSMEM::publishReady(void)
++{
++	if (!fLock) return false;
++	IOLockLock(fLock);
++	if (fStopping || fPublished || !fReady || !fTcsr) {
++		bool already = fPublished;
++		IOLockUnlock(fLock);
++		return already;
++	}
++	fPublished = true;
++	IOLockUnlock(fLock);
++
++	if (!sSlot.publish(this)) {
++		IOLockLock(fLock);
++		fPublished = false;
++		fReady = false;
++		IOLockUnlock(fLock);
++		SWEET_LOG_WARN("SWEET SMEM: planID=H1 phase=start result=%d detail=already-owned\n",
++		    kIOReturnBusy);
++		return false;
++	}
++
++	uint32_t gFree = fGlobalPart.present ? (fGlobalPart.freeCached - fGlobalPart.freeUncached) : 0u;
++	SWEET_LOG_INFO(
++	    "SWEET SMEM: planID=H1 phase=start result=0 base=%#llx sz=%uKB ver=%#x(v%u) toc=%u items=%u gprt=%u(%uKB/%uKB) pmask=%#x(%u) soc137=%u(%uB) tcsr=1 writes=0\n",
++	    (unsigned long long)fBasePa, (unsigned)(fRegionSize >> 10),
++	    fSblVersion, fSmemMajor, fTocEntries, fItemCount,
++	    fGlobalPart.present ? 1u : 0u, fGlobalPart.size >> 10, gFree >> 10,
++	    fPrivatePartMask, fPrivatePartCount,
++	    fSocInfoFound ? 1u : 0u, fSocInfoSize);
++
++	setProperty("SweetSmemABI", (unsigned long long)kIOQcomSmemAbiVersion, 32);
++	setProperty("SweetSmemVersion", (unsigned long long)fSmemMajor, 32);
++	registerService();
++	return true;
++}
++
++IOReturn
++IOQcomSMEM::acquireHwLock(IOQcomTcsrMutex **heldOut)
++{
++	if (!heldOut) return kIOReturnBadArgument;
++	*heldOut = NULL;
++	IOQcomTcsrMutex *tcsr = NULL;
++	if (fLock) {
++		IOLockLock(fLock);
++		if (fTcsr && !fStopping) {
++			tcsr = fTcsr;
++			tcsr->retain();
++		}
++		IOLockUnlock(fLock);
++	}
++	if (!tcsr) return kIOReturnNotReady;
++	IOReturn rc = tcsr->lock(kIOQcomTcsrMutexSmemLockId, kIOQcomTcsrMutexDefaultMs);
++	if (rc != kIOReturnSuccess) {
++		tcsr->release();
++		return rc;
++	}
++	*heldOut = tcsr;
++	return kIOReturnSuccess;
++}
++
++void
++IOQcomSMEM::releaseHwLock(IOQcomTcsrMutex *held)
++{
++	if (!held) return;
++	(void)held->unlock(kIOQcomTcsrMutexSmemLockId);
++	held->release();
++}
++
++IOReturn
++IOQcomSMEM::getGlobalHeapItemLocked(uint32_t item, void **ptrOut, size_t *sizeOut) const
++{
++	if (item >= kIOQcomSmemDefaultItems) return kIOReturnBadArgument;
++	const uint8_t *base = (const uint8_t *)fBase;
++	const SmemHeader *hdr = (const SmemHeader *)base;
++	smemReadBarrier();
++	const SmemGlobalEntry &e = hdr->toc[item];
++	if (e.allocated == 0u) return kIOReturnNotFound;
++	uint32_t auxBase = e.aux_base & 0xfffffffcu;
++	if (auxBase != 0u && auxBase != (uint32_t)fBasePa) return kIOReturnNotFound;
++	if ((uint64_t)e.offset > fRegionSize || (uint64_t)e.size > fRegionSize - (uint64_t)e.offset) {
++		return kIOReturnIOError;
++	}
++	if (ptrOut)  *ptrOut  = (void *)(base + e.offset);
++	if (sizeOut) *sizeOut = (size_t)e.size;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOQcomSMEM::getPrivateItemLocked(const IOQcomSmemPartInfo &part, uint32_t item,
++    void **ptrOut, size_t *sizeOut) const
++{
++	uint8_t *pBase = (uint8_t *)fBase + part.offset;
++	const SmemPartitionHeader *ph = (const SmemPartitionHeader *)pBase;
++	smemReadBarrier();
++
++	uint32_t partSize    = part.size;
++	uint32_t uncachedEnd = ph->offset_free_uncached;
++	uint32_t cachedEnd   = ph->offset_free_cached;
++	if (uncachedEnd < sizeof(SmemPartitionHeader) || uncachedEnd > cachedEnd ||
++	    cachedEnd > partSize) {
++		return kIOReturnIOError;
++	}
++
++	/* 1. Walk uncached list forward from offset sizeof(SmemPartitionHeader) -> uncachedEnd. */
++	uint32_t pos = (uint32_t)sizeof(SmemPartitionHeader);
++	while (pos + (uint32_t)sizeof(SmemPrivateEntry) <= uncachedEnd) {
++		const SmemPrivateEntry *e = (const SmemPrivateEntry *)(pBase + pos);
++		if (e->canary != kIOQcomSmemPrivateCanary) {
++			return kIOReturnIOError;
++		}
++		uint32_t hdrStep = (uint32_t)sizeof(SmemPrivateEntry) + (uint32_t)e->padding_hdr;
++		uint32_t eSize   = e->size;
++		if (hdrStep > uncachedEnd - pos || eSize > uncachedEnd - pos - hdrStep) {
++			return kIOReturnIOError;
++		}
++		if (e->item == item) {
++			if (e->padding_data > eSize) return kIOReturnIOError;
++			if (ptrOut)  *ptrOut  = (void *)(pBase + pos + hdrStep);
++			if (sizeOut) *sizeOut = (size_t)(eSize - e->padding_data);
++			return kIOReturnSuccess;
++		}
++		uint32_t nextPos = pos + hdrStep + eSize;
++		if (nextPos <= pos) return kIOReturnIOError;
++		pos = nextPos;
++	}
++
++	/* 2. Walk cached list backward from partSize -> cachedEnd. */
++	if (cachedEnd == partSize) return kIOReturnNotFound;
++	uint32_t hdrStride = alignUpU32((uint32_t)sizeof(SmemPrivateEntry), part.cacheline);
++	if (hdrStride == 0u || hdrStride > partSize) return kIOReturnIOError;
++	uint32_t cpos = partSize - hdrStride;
++	while (cpos >= cachedEnd && cpos < partSize) {
++		const SmemPrivateEntry *e = (const SmemPrivateEntry *)(pBase + cpos);
++		if (e->canary != kIOQcomSmemPrivateCanary) {
++			return kIOReturnIOError;
++		}
++		uint32_t eSize = e->size;
++		if (eSize > cpos || (cpos - eSize) < cachedEnd) {
++			return kIOReturnIOError;
++		}
++		if (e->item == item) {
++			if (e->padding_data > eSize) return kIOReturnIOError;
++			if (ptrOut)  *ptrOut  = (void *)(pBase + cpos - eSize);
++			if (sizeOut) *sizeOut = (size_t)(eSize - e->padding_data);
++			return kIOReturnSuccess;
++		}
++		uint32_t backStep = eSize + hdrStride;
++		if (backStep > cpos) break;
++		cpos -= backStep;
++	}
++	return kIOReturnNotFound;
++}
++
++IOReturn
++IOQcomSMEM::allocPrivateItemLocked(const IOQcomSmemPartInfo &part, uint32_t item,
++    size_t size, void **ptrOut)
++{
++	if (size == 0u || size > part.size) return kIOReturnBadArgument;
++	uint8_t *pBase = (uint8_t *)fBase + part.offset;
++	SmemPartitionHeader *ph = (SmemPartitionHeader *)pBase;
++	smemReadBarrier();
++
++	uint32_t partSize    = part.size;
++	uint32_t uncachedEnd = ph->offset_free_uncached;
++	uint32_t cachedEnd   = ph->offset_free_cached;
++	if (uncachedEnd < sizeof(SmemPartitionHeader) || uncachedEnd > cachedEnd ||
++	    cachedEnd > partSize) {
++		return kIOReturnIOError;
++	}
++
++	/* Verify item does not already exist in uncached list. */
++	uint32_t pos = (uint32_t)sizeof(SmemPartitionHeader);
++	while (pos + (uint32_t)sizeof(SmemPrivateEntry) <= uncachedEnd) {
++		const SmemPrivateEntry *e = (const SmemPrivateEntry *)(pBase + pos);
++		if (e->canary != kIOQcomSmemPrivateCanary) {
++			return kIOReturnIOError;
++		}
++		uint32_t hdrStep = (uint32_t)sizeof(SmemPrivateEntry) + (uint32_t)e->padding_hdr;
++		uint32_t eSize   = e->size;
++		if (hdrStep > uncachedEnd - pos || eSize > uncachedEnd - pos - hdrStep) {
++			return kIOReturnIOError;
++		}
++		if (e->item == item) {
++			return kIOReturnExclusiveAccess; /* already exists (-EEXIST) */
++		}
++		uint32_t nextPos = pos + hdrStep + eSize;
++		if (nextPos <= pos) return kIOReturnIOError;
++		pos = nextPos;
++	}
++	if (pos > uncachedEnd) return kIOReturnIOError;
++
++	uint32_t alignedSize = alignUpU32((uint32_t)size, 8u);
++	uint32_t allocTotal  = (uint32_t)sizeof(SmemPrivateEntry) + alignedSize;
++	if (allocTotal < alignedSize || allocTotal >= cachedEnd - pos) {
++		return kIOReturnNoSpace;
++	}
++
++	SmemPrivateEntry *dst = (SmemPrivateEntry *)(pBase + pos);
++	dst->canary       = kIOQcomSmemPrivateCanary;
++	dst->item         = (uint16_t)item;
++	dst->size         = alignedSize;
++	dst->padding_data = (uint16_t)(alignedSize - (uint32_t)size);
++	dst->padding_hdr  = 0u;
++	dst->reserved     = 0u;
++
++	uint8_t *payload = pBase + pos + sizeof(SmemPrivateEntry);
++	memset(payload, 0, alignedSize);
++
++	/* Ensure entry header + zeroed payload are visible before advancing free pointer. */
++	smemWriteBarrier();
++	ph->offset_free_uncached = pos + allocTotal;
++	smemWriteBarrier();
++
++	if (ptrOut) *ptrOut = payload;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOQcomSMEM::getItem(uint32_t host, uint32_t item, void **ptrOut, size_t *sizeOut, bool lockHw)
++{
++	if (ptrOut)  *ptrOut  = NULL;
++	if (sizeOut) *sizeOut = 0u;
++	if (!fLock) return kIOReturnNotReady;
++
++	IOQcomTcsrMutex *hwLock = NULL;
++	if (lockHw) {
++		IOReturn lrc = acquireHwLock(&hwLock);
++		if (lrc != kIOReturnSuccess) return lrc;
++	}
++
++	IOLockLock(fLock);
++	if (!fReady || fStopping || !fBase) {
++		IOLockUnlock(fLock);
++		releaseHwLock(hwLock);
++		return kIOReturnNotReady;
++	}
++	if (item >= fItemCount) {
++		IOLockUnlock(fLock);
++		releaseHwLock(hwLock);
++		return kIOReturnBadArgument;
++	}
++
++	IOReturn rc = kIOReturnNotFound;
++	if (host < kIOQcomSmemHostCount && fPrivateParts[host].present) {
++		rc = getPrivateItemLocked(fPrivateParts[host], item, ptrOut, sizeOut);
++	} else if (fGlobalPart.present) {
++		rc = getPrivateItemLocked(fGlobalPart, item, ptrOut, sizeOut);
++	} else {
++		rc = getGlobalHeapItemLocked(item, ptrOut, sizeOut);
++	}
++	if (rc == kIOReturnSuccess) {
++		fGetCount++;
++	}
++	IOLockUnlock(fLock);
++	releaseHwLock(hwLock);
++	return rc;
++}
++
++IOReturn
++IOQcomSMEM::allocItem(uint32_t host, uint32_t item, size_t size, void **ptrOut)
++{
++	if (ptrOut) *ptrOut = NULL;
++	if (!fLock) return kIOReturnNotReady;
++	if (item < kIOQcomSmemFixedItems || size == 0u) return kIOReturnBadArgument;
++
++	IOQcomTcsrMutex *hwLock = NULL;
++	IOReturn lrc = acquireHwLock(&hwLock);
++	if (lrc != kIOReturnSuccess) return lrc;
++
++	IOLockLock(fLock);
++	if (!fReady || fStopping || !fBase) {
++		IOLockUnlock(fLock);
++		releaseHwLock(hwLock);
++		return kIOReturnNotReady;
++	}
++	if (item >= fItemCount) {
++		IOLockUnlock(fLock);
++		releaseHwLock(hwLock);
++		return kIOReturnBadArgument;
++	}
++
++	IOReturn rc = kIOReturnUnsupported;
++	if (host < kIOQcomSmemHostCount && fPrivateParts[host].present) {
++		rc = allocPrivateItemLocked(fPrivateParts[host], item, size, ptrOut);
++	} else if (fGlobalPart.present) {
++		rc = allocPrivateItemLocked(fGlobalPart, item, size, ptrOut);
++	}
++	if (rc == kIOReturnSuccess) {
++		fAllocCount++;
++	}
++	IOLockUnlock(fLock);
++	releaseHwLock(hwLock);
++	return rc;
++}
++
++IOReturn
++IOQcomSMEM::getFreeSpace(uint32_t host, uint32_t *freeBytesOut)
++{
++	if (!freeBytesOut) return kIOReturnBadArgument;
++	*freeBytesOut = 0u;
++	if (!fLock) return kIOReturnNotReady;
++
++	IOLockLock(fLock);
++	if (!fReady || fStopping || !fBase) {
++		IOLockUnlock(fLock);
++		return kIOReturnNotReady;
++	}
++	const IOQcomSmemPartInfo *part = NULL;
++	if (host < kIOQcomSmemHostCount && fPrivateParts[host].present) {
++		part = &fPrivateParts[host];
++	} else if (fGlobalPart.present) {
++		part = &fGlobalPart;
++	}
++	if (!part) {
++		IOLockUnlock(fLock);
++		return kIOReturnNotFound;
++	}
++	const SmemPartitionHeader *ph = (const SmemPartitionHeader *)((const uint8_t *)fBase + part->offset);
++	smemReadBarrier();
++	if (ph->offset_free_cached >= ph->offset_free_uncached) {
++		*freeBytesOut = ph->offset_free_cached - ph->offset_free_uncached;
++	}
++	IOLockUnlock(fLock);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOQcomSMEM::virtToPhys(const void *addr, uint64_t *physOut) const
++{
++	if (!addr || !physOut) return kIOReturnBadArgument;
++	*physOut = 0ULL;
++	if (!fBase || fRegionSize == 0ULL) return kIOReturnNotReady;
++	uintptr_t p = (uintptr_t)addr;
++	uintptr_t b = (uintptr_t)fBase;
++	if (p < b || (p - b) >= (uintptr_t)fRegionSize) {
++		return kIOReturnBadArgument;
++	}
++	*physOut = fBasePa + (uint64_t)(p - b);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOQcomSMEM::copyPartitionInfo(uint32_t host, IOQcomSmemPartInfo *out)
++{
++	if (!out) return kIOReturnBadArgument;
++	memset(out, 0, sizeof(*out));
++	if (!fLock) return kIOReturnNotReady;
++	IOLockLock(fLock);
++	if (!fReady || fStopping) {
++		IOLockUnlock(fLock);
++		return kIOReturnNotReady;
++	}
++	if (host == kIOQcomSmemHostAny || host == kIOQcomSmemGlobalHost) {
++		*out = fGlobalPart;
++	} else if (host < kIOQcomSmemHostCount) {
++		*out = fPrivateParts[host];
++	} else {
++		IOLockUnlock(fLock);
++		return kIOReturnBadArgument;
++	}
++	IOLockUnlock(fLock);
++	return out->present ? kIOReturnSuccess : kIOReturnNotFound;
++}
++
++IOReturn
++IOQcomSMEM::copySnapshot(IOQcomSmemSnapshot *out)
++{
++	if (!out) return kIOReturnBadArgument;
++	memset(out, 0, sizeof(*out));
++	if (!fLock) return kIOReturnNotReady;
++	IOLockLock(fLock);
++	out->ready            = fReady && !fStopping;
++	out->basePa           = fBasePa;
++	out->regionSize       = fRegionSize;
++	out->sblVersion       = fSblVersion;
++	out->smemMajor        = fSmemMajor;
++	out->itemCount        = fItemCount;
++	out->tocEntries       = fTocEntries;
++	out->privatePartMask  = fPrivatePartMask;
++	out->privatePartCount = fPrivatePartCount;
++	out->hasGlobalPart    = fGlobalPart.present;
++	out->globalPartSize   = fGlobalPart.size;
++	if (fGlobalPart.present && fBase) {
++		const SmemPartitionHeader *ph =
++		    (const SmemPartitionHeader *)((const uint8_t *)fBase + fGlobalPart.offset);
++		if (ph->offset_free_cached >= ph->offset_free_uncached) {
++			out->globalFreeBytes = ph->offset_free_cached - ph->offset_free_uncached;
++		}
++	}
++	out->socInfoFound     = fSocInfoFound;
++	out->socInfoSize      = fSocInfoSize;
++	out->getCount         = fGetCount;
++	out->allocCount       = fAllocCount;
++	IOLockUnlock(fLock);
++	return kIOReturnSuccess;
++}
++
++void
++IOQcomSMEM::shutdown(void)
++{
++	sSlot.unpublish(this);
++	IONotifier *notifier = NULL;
++	if (fLock) {
++		IOLockLock(fLock);
++		fStopping = true;
++		fReady = false;
++		fPublished = false;
++		notifier = fTcsrNotifier;
++		fTcsrNotifier = NULL;
++		IOLockUnlock(fLock);
++	}
++	if (notifier) {
++		notifier->remove();
++	}
++}
++
++void
++IOQcomSMEM::releaseResources(void)
++{
++	if (fBase) {
++		ml_io_unmap(fBase, (vm_size_t)fRegionSize);
++		fBase = 0;
++	}
++	if (fTcsr) {
++		fTcsr->release();
++		fTcsr = NULL;
++	}
++	if (fProvider) {
++		fProvider->release();
++		fProvider = NULL;
++	}
++	if (fLock) {
++		IOLockFree(fLock);
++		fLock = NULL;
++	}
++}
++
++bool
++IOQcomSMEM::willTerminate(IOService *provider, IOOptionBits options)
++{
++	shutdown();
++	return IOService::willTerminate(provider, options);
++}
++
++void
++IOQcomSMEM::stop(IOService *provider)
++{
++	shutdown();
++	releaseResources();
++	if (fSuperStarted) {
++		fSuperStarted = false;
++		IOService::stop(provider);
++	}
++}
++
++void
++IOQcomSMEM::free(void)
++{
++	shutdown();
++	releaseResources();
++	IOService::free();
++}
++
++#endif /* ARM64_BOARD_CONFIG_MH2LM */
+diff --git a/iokit/Kernel/arm/IOQcomSMEM.h b/iokit/Kernel/arm/IOQcomSMEM.h
+new file mode 100644
+index 0000000..62175f5
+--- /dev/null
++++ b/iokit/Kernel/arm/IOQcomSMEM.h
+@@ -0,0 +1,164 @@
++/*
++ * Qualcomm SM8150 SMEM v12 Shared Memory IOService (H1b).
++ *
++ * ADT-matched singleton (/arm-io/smem, "qcom,sm8150-smem"):
++ *   - Maps SMEM region 0x86000000 / 2 MiB via ml_io_map_unmappable(VM_WIMG_WCOMB)
++ *     (never consumes the 8 MiB ml_io_map() window).
++ *   - Strictly 0 SMEM writes at start(): validates SBL v12 header, $TOC,
++ *     SIII dynamic item count, global $PRT (0xfffe), and all APPS (host 0)
++ *     private partitions (MPSS=1, ADSP=2, SLPI=3, CDSP=5, TZ=6, etc.).
++ *   - Production getItem() (uncached + cached lists with 0xa5a5 canary &
++ *     strict overflow-safe bounds checks), allocItem() (TCSR mutex #3 +
++ *     8-byte alignment + dmb oshst ordering), getFreeSpace(), virtToPhys().
++ */
++#ifndef IOQCOM_SMEM_H
++#define IOQCOM_SMEM_H
++
++#include <stdint.h>
++#include <stdbool.h>
++#include <stddef.h>
++
++#ifdef __cplusplus
++#if defined(ARM64_BOARD_CONFIG_MH2LM)
++
++#include <IOKit/IOService.h>
++#include <IOKit/IOLocks.h>
++#include <mach/vm_param.h>
++
++class IOQcomTcsrMutex;
++
++enum : uint32_t {
++	kIOQcomSmemAbiVersion       = 1u,
++	kIOQcomSmemMinRegionSize    = 0x100000u, /* >= 1 MiB */
++	kIOQcomSmemPtableTailOff    = 0x1000u,   /* $TOC sits 4 KiB from end */
++	kIOQcomSmemSblVerIndex      = 7u,
++	kIOQcomSmemVerGlobalHeap    = 11u,
++	kIOQcomSmemVerGlobalPart    = 12u,
++	kIOQcomSmemFixedItems       = 8u,
++	kIOQcomSmemDefaultItems     = 512u,
++	kIOQcomSmemMaxItems         = 4096u,
++	kIOQcomSmemHostApps         = 0u,
++	kIOQcomSmemHostMpss         = 1u,
++	kIOQcomSmemHostAdsp         = 2u,
++	kIOQcomSmemHostSlpi         = 3u,
++	kIOQcomSmemHostCdsp         = 5u,
++	kIOQcomSmemHostTz           = 6u,
++	kIOQcomSmemHostCount        = 13u,
++	kIOQcomSmemGlobalHost       = 0xfffeu,
++	kIOQcomSmemHostAny          = 0xffffffffu,
++	kIOQcomSmemPrivateCanary    = 0xa5a5u,
++
++	/* Well-known read-only SMEM item IDs for boot verification. */
++	kIOQcomSmemItemSocInfo      = 137u,
++	kIOQcomSmemItemGlinkDesc    = 478u,
++	kIOQcomSmemItemGlinkTxFifo  = 479u,
++	kIOQcomSmemItemGlinkRxFifo  = 480u,
++};
++
++struct IOQcomSmemPartInfo {
++	bool     present;
++	uint16_t host0;
++	uint16_t host1;
++	uint32_t offset;
++	uint32_t size;
++	uint32_t cacheline;
++	uint32_t freeUncached;
++	uint32_t freeCached;
++};
++
++struct IOQcomSmemSnapshot {
++	bool     ready;
++	uint64_t basePa;
++	uint64_t regionSize;
++	uint32_t sblVersion;
++	uint32_t smemMajor;
++	uint32_t itemCount;
++	uint32_t tocEntries;
++	uint32_t privatePartMask;
++	uint32_t privatePartCount;
++	bool     hasGlobalPart;
++	uint32_t globalPartSize;
++	uint32_t globalFreeBytes;
++	bool     socInfoFound;
++	uint32_t socInfoSize;
++	uint64_t getCount;
++	uint64_t allocCount;
++};
++
++class IONotifier;
++class IOQcomSMEM;
++
++typedef bool (*IOQcomSmemReadyCallback)(void *ctx, IOQcomSMEM *ctrl);
++
++template <typename T>
++struct IOQcomSingletonSlot;
++
++class IOQcomSMEM : public IOService {
++	OSDeclareDefaultStructors(IOQcomSMEM);
++
++public:
++	bool init(OSDictionary *dictionary = NULL) APPLE_KEXT_OVERRIDE;
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	bool willTerminate(IOService *provider, IOOptionBits options) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++
++	static IOQcomSMEM *copyController(void);
++	static IONotifier *watchController(IOQcomSmemReadyCallback cb, void *ctx);
++	static IOQcomSMEM *waitForController(uint64_t timeoutNs = 5000000000ULL);
++
++	IOReturn getItem(uint32_t host, uint32_t item, void **ptrOut, size_t *sizeOut,
++	    bool lockHw = true);
++	IOReturn allocItem(uint32_t host, uint32_t item, size_t size, void **ptrOut = NULL);
++	IOReturn getFreeSpace(uint32_t host, uint32_t *freeBytesOut);
++	IOReturn virtToPhys(const void *addr, uint64_t *physOut) const;
++	IOReturn copyPartitionInfo(uint32_t host, IOQcomSmemPartInfo *out);
++	IOReturn copySnapshot(IOQcomSmemSnapshot *out);
++
++private:
++	IOLock            *fLock;
++	IOService         *fProvider;
++	IOQcomTcsrMutex   *fTcsr;
++	IONotifier        *fTcsrNotifier;
++	uint64_t           fBasePa;
++	uint64_t           fRegionSize;
++	vm_offset_t        fBase;
++
++	uint32_t           fSblVersion;
++	uint32_t           fSmemMajor;
++	uint32_t           fItemCount;
++	uint32_t           fTocEntries;
++	uint32_t           fPrivatePartMask;
++	uint32_t           fPrivatePartCount;
++	IOQcomSmemPartInfo fGlobalPart;
++	IOQcomSmemPartInfo fPrivateParts[kIOQcomSmemHostCount];
++	bool               fSocInfoFound;
++	uint32_t           fSocInfoSize;
++
++	uint64_t           fGetCount;
++	uint64_t           fAllocCount;
++
++	bool               fReady;
++	bool               fPublished;
++	bool               fStopping;
++	bool               fSuperStarted;
++
++	static bool tcsrMatchedHandler(void *ctx, IOQcomTcsrMutex *tcsr);
++	bool     publishReady(void);
++	IOReturn parseSmemReadOnlyLocked(void);
++	IOReturn getPrivateItemLocked(const IOQcomSmemPartInfo &part, uint32_t item,
++	    void **ptrOut, size_t *sizeOut) const;
++	IOReturn getGlobalHeapItemLocked(uint32_t item, void **ptrOut, size_t *sizeOut) const;
++	IOReturn allocPrivateItemLocked(const IOQcomSmemPartInfo &part, uint32_t item,
++	    size_t size, void **ptrOut);
++	IOReturn acquireHwLock(IOQcomTcsrMutex **heldOut);
++	void     releaseHwLock(IOQcomTcsrMutex *held);
++	void     shutdown(void);
++	void     releaseResources(void);
++
++	static IOQcomSingletonSlot<IOQcomSMEM> sSlot;
++};
++
++#endif /* ARM64_BOARD_CONFIG_MH2LM */
++#endif /* __cplusplus */
++#endif /* IOQCOM_SMEM_H */
+diff --git a/iokit/Kernel/arm/IOQcomTcsrMutex.cpp b/iokit/Kernel/arm/IOQcomTcsrMutex.cpp
+new file mode 100644
+index 0000000..eb6f84e
+--- /dev/null
++++ b/iokit/Kernel/arm/IOQcomTcsrMutex.cpp
+@@ -0,0 +1,353 @@
++/*
++ * Qualcomm SM8150 TCSR Hardware Spinlock Bank IOService (H1a).
++ */
++#include "IOQcomTcsrMutex.h"
++
++#if defined(ARM64_BOARD_CONFIG_MH2LM)
++
++#include "IOQcomServiceReady.h"
++#include <IOKit/IOLib.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <libkern/c++/OSData.h>
++#include <vm/memory_types.h>
++#include <kern/clock.h>
++#include <string.h>
++#define SWEET_LOG_SINK IOLog
++#include "../../../bsd/dev/sweet_log_level.h"
++
++extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
++extern "C" void ml_io_unmap(vm_offset_t, vm_size_t);
++extern "C" void delay(int usec);
++
++namespace {
++
++static bool
++tcsrReadU32Prop(IOService *provider, const char *key, uint32_t *out)
++{
++	if (!provider || !key || !out) return false;
++	OSData *d = OSDynamicCast(OSData, provider->getProperty(key));
++	if (!d || d->getLength() < sizeof(uint32_t) || !d->getBytesNoCopy()) return false;
++	memcpy(out, d->getBytesNoCopy(), sizeof(uint32_t));
++	return true;
++}
++
++static bool
++tcsrReadReg0(IOService *provider, uint64_t *paOut, uint64_t *sizeOut)
++{
++	if (!provider || !paOut || !sizeOut) return false;
++	IODeviceMemory *mem = provider->getDeviceMemoryWithIndex(0);
++	if (!mem) return false;
++	*paOut   = (uint64_t)mem->getPhysicalAddress();
++	*sizeOut = (uint64_t)mem->getLength();
++	return (*paOut != 0ULL && *sizeOut != 0ULL);
++}
++
++
++} /* namespace */
++
++OSDefineMetaClassAndStructors(IOQcomTcsrMutex, IOService);
++IOQcomSingletonSlot<IOQcomTcsrMutex> IOQcomTcsrMutex::sSlot = { NULL, NULL };
++
++IOQcomTcsrMutex *
++IOQcomTcsrMutex::copyController(void)
++{
++	return sSlot.copy();
++}
++
++IONotifier *
++IOQcomTcsrMutex::watchController(IOQcomTcsrReadyCallback cb, void *ctx)
++{
++	return ioQcomWatchService<IOQcomTcsrMutex>("IOQcomTcsrMutex", cb, ctx);
++}
++
++IOQcomTcsrMutex *
++IOQcomTcsrMutex::waitForController(uint64_t timeoutNs)
++{
++	return ioQcomWaitForService<IOQcomTcsrMutex>("IOQcomTcsrMutex", sSlot, timeoutNs);
++}
++
++uint32_t
++IOQcomTcsrMutex::read32(uint32_t off) const
++{
++	uint32_t v = *(const volatile uint32_t *)(fBase + off);
++#if defined(__aarch64__)
++	__asm__ volatile("dmb oshld" ::: "memory");
++#else
++	__atomic_thread_fence(__ATOMIC_ACQUIRE);
++#endif
++	return v;
++}
++
++void
++IOQcomTcsrMutex::write32(uint32_t off, uint32_t val) const
++{
++#if defined(__aarch64__)
++	__asm__ volatile("dmb oshst" ::: "memory");
++#else
++	__atomic_thread_fence(__ATOMIC_RELEASE);
++#endif
++	*(volatile uint32_t *)(fBase + off) = val;
++#if defined(__aarch64__)
++	__asm__ volatile("dsb osh" ::: "memory");
++#else
++	__atomic_thread_fence(__ATOMIC_SEQ_CST);
++#endif
++}
++
++bool
++IOQcomTcsrMutex::init(OSDictionary *dictionary)
++{
++	if (!IOService::init(dictionary)) return false;
++	fStateLock = NULL;
++	memset(fSlotLocks, 0, sizeof(fSlotLocks));
++	fProvider = NULL;
++	fBasePa = 0ULL;
++	fRegSize = 0ULL;
++	fBase = 0;
++	fArrivalOwner3 = 0u;
++	fLockAcquires = 0ULL;
++	fLockContentions = 0ULL;
++	fLockTimeouts = 0ULL;
++	fReady = false;
++	fStopping = false;
++	fSuperStarted = false;
++	return true;
++}
++
++bool
++IOQcomTcsrMutex::start(IOService *provider)
++{
++	if (!provider || !IOService::start(provider)) return false;
++	fSuperStarted = true;
++
++	uint32_t abi = 0u;
++	if (!tcsrReadU32Prop(provider, "sweet,tcsr-mutex-abi", &abi) ||
++	    abi != kIOQcomTcsrMutexAbiVersion) {
++		SWEET_LOG_ERROR("SWEET TCSR: planID=H1 phase=start result=%d detail=invalid-abi\n",
++		    kIOReturnBadArgument);
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	uint64_t pa = 0ULL, sz = 0ULL;
++	if (!tcsrReadReg0(provider, &pa, &sz) || sz < kIOQcomTcsrMutexMinSize) {
++		SWEET_LOG_ERROR("SWEET TCSR: planID=H1 phase=start result=%d detail=invalid-reg\n",
++		    kIOReturnBadArgument);
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	fStateLock = IOLockAlloc();
++	if (!fStateLock) {
++		releaseResources();
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++	for (uint32_t i = 0u; i < kIOQcomTcsrMutexNumLocks; ++i) {
++		fSlotLocks[i] = IOLockAlloc();
++		if (!fSlotLocks[i]) {
++			releaseResources();
++			IOService::stop(provider);
++			fSuperStarted = false;
++			return false;
++		}
++	}
++
++	if (sSlot.isOwned()) {
++		SWEET_LOG_WARN("SWEET TCSR: planID=H1 phase=start result=%d detail=already-owned\n",
++		    kIOReturnBusy);
++		releaseResources();
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	fBasePa  = pa;
++	fRegSize = sz;
++	fBase    = ml_io_map_unmappable((vm_offset_t)fBasePa, (vm_size_t)fRegSize, VM_WIMG_IO);
++	if (!fBase) {
++		SWEET_LOG_ERROR("SWEET TCSR: planID=H1 phase=start result=%d detail=map-failed\n",
++		    kIOReturnNoMemory);
++		releaseResources();
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++	provider->retain();
++	fProvider = provider;
++
++	/* Strictly 0 MMIO writes at start(): read arrival owner of lock #3 only. */
++	fArrivalOwner3 = read32(kIOQcomTcsrMutexSmemLockId * kIOQcomTcsrMutexStride);
++	/* Ready-before-publish: mark fReady BEFORE exposing singleton or registerService(). */
++	__atomic_store_n(&fReady, true, __ATOMIC_RELEASE);
++
++	if (!sSlot.publish(this)) {
++		__atomic_store_n(&fReady, false, __ATOMIC_RELEASE);
++		SWEET_LOG_WARN("SWEET TCSR: planID=H1 phase=start result=%d detail=already-owned\n",
++		    kIOReturnBusy);
++		releaseResources();
++		IOService::stop(provider);
++		fSuperStarted = false;
++		return false;
++	}
++
++	setProperty("SweetTcsrMutexABI", (unsigned long long)kIOQcomTcsrMutexAbiVersion, 32);
++	registerService();
++
++	SWEET_LOG_INFO(
++	    "SWEET TCSR: planID=H1 phase=start result=0 base=%#llx size=%#llx locks=%u owner3=%u writes=0\n",
++	    (unsigned long long)fBasePa, (unsigned long long)fRegSize,
++	    kIOQcomTcsrMutexNumLocks, fArrivalOwner3);
++	return true;
++}
++
++IOReturn
++IOQcomTcsrMutex::lock(uint32_t lockId, uint32_t timeoutMs)
++{
++	if (lockId >= kIOQcomTcsrMutexNumLocks) return kIOReturnBadArgument;
++	if (!__atomic_load_n(&fReady, __ATOMIC_ACQUIRE) ||
++	    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) || !fBase || !fSlotLocks[lockId]) {
++		return kIOReturnNotReady;
++	}
++
++	IOLockLock(fSlotLocks[lockId]);
++	if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
++		IOLockUnlock(fSlotLocks[lockId]);
++		return kIOReturnNotReady;
++	}
++
++	uint32_t off = lockId * kIOQcomTcsrMutexStride;
++	uint64_t deadline = 0ULL;
++	nanoseconds_to_absolutetime((uint64_t)timeoutMs * 1000000ULL, &deadline);
++	deadline += mach_absolute_time();
++
++	bool contended = false;
++	for (;;) {
++		write32(off, kIOQcomTcsrMutexAppsOwnerId);
++		uint32_t owner = read32(off);
++		if (owner == kIOQcomTcsrMutexAppsOwnerId) {
++			__atomic_add_fetch(&fLockAcquires, 1ULL, __ATOMIC_RELAXED);
++			if (contended) {
++				__atomic_add_fetch(&fLockContentions, 1ULL, __ATOMIC_RELAXED);
++			}
++			return kIOReturnSuccess;
++		}
++		contended = true;
++		if (mach_absolute_time() > deadline) {
++			__atomic_add_fetch(&fLockTimeouts, 1ULL, __ATOMIC_RELAXED);
++			IOLockUnlock(fSlotLocks[lockId]);
++			SWEET_LOG_WARN("SWEET TCSR: planID=H1 phase=lock result=%d id=%u owner=%u\n",
++			    kIOReturnTimeout, lockId, owner);
++			return kIOReturnTimeout;
++		}
++		delay(10);
++	}
++}
++
++IOReturn
++IOQcomTcsrMutex::unlock(uint32_t lockId)
++{
++	if (lockId >= kIOQcomTcsrMutexNumLocks) return kIOReturnBadArgument;
++	if (!fBase || !fSlotLocks[lockId]) return kIOReturnNotReady;
++
++	uint32_t off = lockId * kIOQcomTcsrMutexStride;
++	uint32_t owner = read32(off);
++	if (owner != kIOQcomTcsrMutexAppsOwnerId) {
++		SWEET_LOG_WARN("SWEET TCSR: planID=H1 phase=unlock id=%u unexpected-owner=%u\n",
++		    lockId, owner);
++	}
++	write32(off, 0u);
++	IOLockUnlock(fSlotLocks[lockId]);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOQcomTcsrMutex::readOwner(uint32_t lockId, uint32_t *ownerOut) const
++{
++	if (lockId >= kIOQcomTcsrMutexNumLocks || !ownerOut) return kIOReturnBadArgument;
++	if (!__atomic_load_n(&fReady, __ATOMIC_ACQUIRE) || !fBase) return kIOReturnNotReady;
++	*ownerOut = read32(lockId * kIOQcomTcsrMutexStride);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOQcomTcsrMutex::copySnapshot(IOQcomTcsrMutexSnapshot *out)
++{
++	if (!out) return kIOReturnBadArgument;
++	memset(out, 0, sizeof(*out));
++	if (!fStateLock) return kIOReturnNotReady;
++	IOLockLock(fStateLock);
++	out->ready           = __atomic_load_n(&fReady, __ATOMIC_ACQUIRE) &&
++	                       !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE);
++	out->basePa          = fBasePa;
++	out->regSize         = fRegSize;
++	out->numLocks        = kIOQcomTcsrMutexNumLocks;
++	out->arrivalOwner3   = fArrivalOwner3;
++	out->lockAcquires    = __atomic_load_n(&fLockAcquires, __ATOMIC_ACQUIRE);
++	out->lockContentions = __atomic_load_n(&fLockContentions, __ATOMIC_ACQUIRE);
++	out->lockTimeouts    = __atomic_load_n(&fLockTimeouts, __ATOMIC_ACQUIRE);
++	IOLockUnlock(fStateLock);
++	return kIOReturnSuccess;
++}
++
++void
++IOQcomTcsrMutex::shutdown(void)
++{
++	__atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
++	__atomic_store_n(&fReady, false, __ATOMIC_RELEASE);
++	sSlot.unpublish(this);
++}
++
++void
++IOQcomTcsrMutex::releaseResources(void)
++{
++	if (fBase) {
++		ml_io_unmap(fBase, (vm_size_t)fRegSize);
++		fBase = 0;
++	}
++	if (fProvider) {
++		fProvider->release();
++		fProvider = NULL;
++	}
++	for (uint32_t i = 0u; i < kIOQcomTcsrMutexNumLocks; ++i) {
++		if (fSlotLocks[i]) {
++			IOLockFree(fSlotLocks[i]);
++			fSlotLocks[i] = NULL;
++		}
++	}
++	if (fStateLock) {
++		IOLockFree(fStateLock);
++		fStateLock = NULL;
++	}
++}
++
++bool
++IOQcomTcsrMutex::willTerminate(IOService *provider, IOOptionBits options)
++{
++	shutdown();
++	return IOService::willTerminate(provider, options);
++}
++
++void
++IOQcomTcsrMutex::stop(IOService *provider)
++{
++	shutdown();
++	releaseResources();
++	if (fSuperStarted) {
++		fSuperStarted = false;
++		IOService::stop(provider);
++	}
++}
++
++void
++IOQcomTcsrMutex::free(void)
++{
++	shutdown();
++	releaseResources();
++	IOService::free();
++}
++
++#endif /* ARM64_BOARD_CONFIG_MH2LM */
+diff --git a/iokit/Kernel/arm/IOQcomTcsrMutex.h b/iokit/Kernel/arm/IOQcomTcsrMutex.h
+new file mode 100644
+index 0000000..bf083ed
+--- /dev/null
++++ b/iokit/Kernel/arm/IOQcomTcsrMutex.h
+@@ -0,0 +1,98 @@
++/*
++ * Qualcomm SM8150 TCSR Hardware Spinlock Bank IOService (H1a).
++ *
++ * ADT-matched singleton (/arm-io/tcsr-mutex, "qcom,sm8150-tcsr-mutex"):
++ *   - Maps TCSR mutex bank 0x01f40000 / 0x20000 (32 locks, stride 0x1000;
++ *     SMEM remote spinlock #3 lives at 0x01f43000).
++ *   - Strictly 0 MMIO writes at start() (reads arrival owner3 only).
++ *   - Local CPU serialization via IOLock + hardware atomic ownership
++ *     (write APPS owner ID 1, read back == 1, unlock by writing 0).
++ */
++#ifndef IOQCOM_TCSR_MUTEX_H
++#define IOQCOM_TCSR_MUTEX_H
++
++#include <stdint.h>
++#include <stdbool.h>
++#include <stddef.h>
++
++#ifdef __cplusplus
++#if defined(ARM64_BOARD_CONFIG_MH2LM)
++
++#include <IOKit/IOService.h>
++#include <IOKit/IOLocks.h>
++#include <mach/vm_param.h>
++
++enum : uint32_t {
++	kIOQcomTcsrMutexAbiVersion  = 1u,
++	kIOQcomTcsrMutexNumLocks    = 32u,
++	kIOQcomTcsrMutexStride      = 0x1000u,
++	kIOQcomTcsrMutexMinSize     = (kIOQcomTcsrMutexNumLocks * kIOQcomTcsrMutexStride),
++	kIOQcomTcsrMutexAppsOwnerId = 1u,
++	kIOQcomTcsrMutexSmemLockId  = 3u,
++	kIOQcomTcsrMutexDefaultMs   = 1000u,
++};
++
++struct IOQcomTcsrMutexSnapshot {
++	bool     ready;
++	uint64_t basePa;
++	uint64_t regSize;
++	uint32_t numLocks;
++	uint32_t arrivalOwner3;
++	uint64_t lockAcquires;
++	uint64_t lockContentions;
++	uint64_t lockTimeouts;
++};
++
++class IONotifier;
++class IOQcomTcsrMutex;
++
++typedef bool (*IOQcomTcsrReadyCallback)(void *ctx, IOQcomTcsrMutex *ctrl);
++
++template <typename T>
++struct IOQcomSingletonSlot;
++
++class IOQcomTcsrMutex : public IOService {
++	OSDeclareDefaultStructors(IOQcomTcsrMutex);
++
++public:
++	bool init(OSDictionary *dictionary = NULL) APPLE_KEXT_OVERRIDE;
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	bool willTerminate(IOService *provider, IOOptionBits options) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++
++	static IOQcomTcsrMutex *copyController(void);
++	static IONotifier      *watchController(IOQcomTcsrReadyCallback cb, void *ctx);
++	static IOQcomTcsrMutex *waitForController(uint64_t timeoutNs = 5000000000ULL);
++
++	IOReturn lock(uint32_t lockId, uint32_t timeoutMs = kIOQcomTcsrMutexDefaultMs);
++	IOReturn unlock(uint32_t lockId);
++	IOReturn readOwner(uint32_t lockId, uint32_t *ownerOut) const;
++	IOReturn copySnapshot(IOQcomTcsrMutexSnapshot *out);
++
++private:
++	IOLock      *fStateLock;
++	IOLock      *fSlotLocks[kIOQcomTcsrMutexNumLocks];
++	IOService   *fProvider;
++	uint64_t     fBasePa;
++	uint64_t     fRegSize;
++	vm_offset_t  fBase;
++	uint32_t     fArrivalOwner3;
++	uint64_t     fLockAcquires;
++	uint64_t     fLockContentions;
++	uint64_t     fLockTimeouts;
++	bool         fReady;
++	bool         fStopping;
++	bool         fSuperStarted;
++
++	uint32_t read32(uint32_t off) const;
++	void     write32(uint32_t off, uint32_t val) const;
++	void     shutdown(void);
++	void     releaseResources(void);
++
++	static IOQcomSingletonSlot<IOQcomTcsrMutex> sSlot;
++};
++
++#endif /* ARM64_BOARD_CONFIG_MH2LM */
++#endif /* __cplusplus */
++#endif /* IOQCOM_TCSR_MUTEX_H */

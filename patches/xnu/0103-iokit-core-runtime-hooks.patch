@@ -1,0 +1,414 @@
+Subject: [PATCH] L1: IOKit core runtime hooks (interrupts, locks, workloop, userclient, BSD init)
+
+Layer: 1 (IOKit Core)
+Depends on: L1 (0101-0102)
+License: APSL-2.0
+
+Adds minimal IOKit core adaptations required by native SM8150 C++ drivers
+and iOS 16.7.16 userspace services (IOInterruptController, IOLocks,
+IOService, IOUserClient, IOWorkLoop, and IOKitBSDInit root-media matching).
+
+Files (6):
+ iokit/Kernel/IOInterruptController.cpp |  16 ++++-
+ iokit/Kernel/IOLocks.cpp               |  14 +++-
+ iokit/Kernel/IOService.cpp             |  19 ++++++
+ iokit/Kernel/IOUserClient.cpp          | 116 ++++++++++++++++++++++++++++++++-
+ iokit/Kernel/IOWorkLoop.cpp            |  50 +++++++++++++-
+ iokit/bsddev/IOKitBSDInit.cpp          |  18 +++++
+ 6 files changed, 226 insertions(+), 7 deletions(-)
+---
+diff --git a/iokit/Kernel/IOInterruptController.cpp b/iokit/Kernel/IOInterruptController.cpp
+index ebc7c26..95484ee 100644
+--- a/iokit/Kernel/IOInterruptController.cpp
++++ b/iokit/Kernel/IOInterruptController.cpp
+@@ -843,11 +843,23 @@ IOSharedInterruptController::handleInterrupt(void * /*refCon*/,
+ 
+ 	// if any of the vectors are dissabled, then dissable this controller.
+ 	IOSimpleLockLock(controllerLock);
+-	if (vectorsEnabled != vectorsRegistered) {
+-		nub->disableInterrupt(0);
++	bool disableController = (vectorsEnabled != vectorsRegistered);
++	if (disableController) {
+ 		controllerDisabled = 1;
+ 	}
+ 	IOSimpleLockUnlock(controllerLock);
++	/*
++	 * MH2LM: the disable request leaves the lock scope. When this nub's
++	 * interrupt source points back at this controller -- which is how
++	 * registerInterrupt() fills it in -- nub->disableInterrupt(0) re-enters
++	 * IOSharedInterruptController::disableInterrupt, whose first act is
++	 * IOSimpleLockLockDisableInterrupt(controllerLock). Calling it with the
++	 * lock held makes that a recursive hwlock acquisition on the interrupt
++	 * thread, which panics.
++	 */
++	if (disableController) {
++		nub->disableInterrupt(0);
++	}
+ 
+ 	return kIOReturnSuccess;
+ }
+diff --git a/iokit/Kernel/IOLocks.cpp b/iokit/Kernel/IOLocks.cpp
+index 5ed919c..3227e1a 100644
+--- a/iokit/Kernel/IOLocks.cpp
++++ b/iokit/Kernel/IOLocks.cpp
+@@ -33,6 +33,9 @@
+ #include <IOKit/assert.h>
+ 
+ #include <IOKit/IOLocksPrivate.h>
++#ifdef SWEET
++#include "../../bsd/dev/sweet_log_level.h"
++#endif
+ 
+ extern "C" {
+ #include <kern/locks.h>
+@@ -346,7 +349,16 @@ IORWLockGetMachLock( IORWLock * lock)
+ IOSimpleLock *
+ IOSimpleLockAlloc( void )
+ {
+-	return lck_spin_alloc_init( IOLockGroup, LCK_ATTR_NULL);
++	IOSimpleLock *lock = lck_spin_alloc_init( IOLockGroup, LCK_ATTR_NULL);
++
++#ifdef SWEET
++	/* A recursive-acquisition panic prints the lock pointer; enable with
++	 * sweetlog=4 when diagnosing lock contention/recursion. */
++	SWEET_LOG_DEBUG("SWEET IOLOCK: simple lock %p allocated by %p\n", lock,
++	    (void *)__builtin_return_address(0));
++#endif
++
++	return lock;
+ }
+ 
+ void
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index 8559a66..59c834e 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -5126,7 +5126,9 @@ IOService::publishHiddenMedia(IOService * parent)
+ 	bool                wasHiding;
+ 
+ 	iomediaClass = OSMetaClass::getMetaClassWithName(gIOMediaKey);
++#if !defined(ARM64_BOARD_CONFIG_SWEET)
+ 	assert(iomediaClass);
++#endif
+ 
+ 	LOCKWRITENOTIFY();
+ 	wasHiding = gIOServiceHideIOMedia;
+@@ -5135,6 +5137,13 @@ IOService::publishHiddenMedia(IOService * parent)
+ 	}
+ 	UNLOCKNOTIFY();
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/* SWEET has no IOStorageFamily: without the IOMedia class no media exists to unhide. */
++	if (!iomediaClass) {
++		wasHiding = false;
++	}
++#endif
++
+ 	FindRootMediaContext ctx = { .services = NULL, .parent = parent };
+ 
+ 	if (wasHiding) {
+@@ -5179,7 +5188,17 @@ IOService::setRootMedia(IOService * root)
+ 	bool unhide;
+ 
+ 	ioblockstoragedriverClass = OSMetaClass::getMetaClassWithName(gIOBlockStorageDriverKey);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/*
++	 * SWEET has no IOStorageFamily, so no service can be a block storage
++	 * driver: the root (e.g. a RAM disk) is not block media, as for image boot.
++	 */
++	if (!ioblockstoragedriverClass) {
++		root = NULL;
++	}
++#else
+ 	assert(ioblockstoragedriverClass);
++#endif
+ 
+ 	while (root) {
+ 		if (root->metaCast(ioblockstoragedriverClass)) {
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 2613ab5..163fce1 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2599,7 +2599,62 @@ is_io_service_match_property_table_bin(
+ 	return internal_io_service_match_property_table(service, matching, matchingCnt, matches);
+ }
+ 
+-static kern_return_t
++static 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * SWEET IOKit trace: registry and matching calls made by the processes
++ * named in boot-arg sweetiolog (comma separated, default "backboardd,SpringBoard";
++ * "-" turns it off) are printed as "IOK name: ...", at most 400 lines per
++ * boot, to find out what a daemon looks for before it gives up.
++ */
++static char sweet_iolog_names[128];
++static int sweet_iolog_parsed;
++static uint32_t sweet_iolog_lines;
++
++static bool
++sweet_iolog(char *name, size_t len)
++{
++	if (!sweet_iolog_parsed) {
++		if (!PE_parse_boot_argn("sweetiolog", sweet_iolog_names, sizeof(sweet_iolog_names))) {
++			strlcpy(sweet_iolog_names, "backboardd,SpringBoard", sizeof(sweet_iolog_names));
++		}
++		sweet_iolog_parsed = 1;
++	}
++	if (sweet_iolog_lines >= 400) {
++		return false;
++	}
++	proc_selfname(name, (int)len);
++	size_t n = strlen(name);
++	for (const char *t = sweet_iolog_names; *t;) {
++		const char *end = strchr(t, ',');
++		size_t tl = end ? (size_t)(end - t) : strlen(t);
++		if (tl == n && n > 0 && strncmp(t, name, n) == 0) {
++			sweet_iolog_lines++;
++			return true;
++		}
++		if (!end) {
++			break;
++		}
++		t = end + 1;
++	}
++	return false;
++}
++
++/* Compact XML of a matching dictionary, at most 240 characters. */
++static void
++sweet_iolog_dict(const char *name, const char *what, OSObject *dict, const char *result)
++{
++	OSSerialize *ser = OSSerialize::withCapacity(256);
++	const char *text = "?";
++	if (ser != NULL && dict != NULL && dict->serialize(ser)) {
++		text = ser->text();
++	}
++	IOLog("IOK %s: %s %.240s -> %s\n", name, what, text, result);
++	OSSafeReleaseNULL(ser);
++}
++#endif
++
++kern_return_t
+ internal_io_service_get_matching_services(
+ 	mach_port_t main_port,
+ 	const char * matching,
+@@ -2619,7 +2674,23 @@ internal_io_service_get_matching_services(
+ 
+ 	if ((dict = OSDynamicCast( OSDictionary, obj))) {
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
+-		*existing = IOUserIterator::withIterator(IOService::getMatchingServices( dict ));
++		OSIterator *found = IOService::getMatchingServices( dict );
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		char sname[32];
++		if (sweet_iolog(sname, sizeof(sname))) {
++			unsigned int count = 0;
++			if (found != NULL) {
++				while (found->getNextObject() != NULL) {
++					count++;
++				}
++				found->reset();
++			}
++			char res[16];
++			snprintf(res, sizeof(res), "%u found", count);
++			sweet_iolog_dict(sname, "matching", dict, res);
++		}
++#endif
++		*existing = IOUserIterator::withIterator(found);
+ 		kr = kIOReturnSuccess;
+ 	} else {
+ 		kr = kIOReturnBadArgument;
+@@ -2704,6 +2775,13 @@ internal_io_service_get_matching_service(
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
+ 		*service = IOService::copyMatchingService( dict );
+ 		kr = *service ? kIOReturnSuccess : kIOReturnNotFound;
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		char sname[32];
++		if (sweet_iolog(sname, sizeof(sname))) {
++			sweet_iolog_dict(sname, "matching1", dict,
++			    *service ? (*service)->getMetaClass()->getClassName() : "none");
++		}
++#endif
+ 	} else {
+ 		kr = kIOReturnBadArgument;
+ 	}
+@@ -2807,6 +2885,14 @@ internal_io_service_add_notification(
+ 			continue;
+ 		}
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		{
++			char sname[32];
++			if (sweet_iolog(sname, sizeof(sname))) {
++				sweet_iolog_dict(sname, notification_type, dict, "notify");
++			}
++		}
++#endif
+ 
+ 		if ((sym == gIOPublishNotification)
+ 		    || (sym == gIOFirstPublishNotification)) {
+@@ -3274,6 +3360,15 @@ is_io_registry_entry_from_path(
+ 	}
+ 
+ 	entry = IORegistryEntry::fromPath( path );
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	{
++		char sname[32];
++		if (sweet_iolog(sname, sizeof(sname))) {
++			IOLog("IOK %s: path %.200s -> %s\n", sname, path,
++			    entry ? entry->getMetaClass()->getClassName() : "none");
++		}
++	}
++#endif
+ 
+ 	if (!entry && IOTaskRegistryCompatibility(current_task())) {
+ 		OSDictionary * matching;
+@@ -4083,6 +4178,14 @@ is_io_registry_entry_get_child_iterator(
+ 
+ 	*iterator = IOUserIterator::withIterator(entry->getChildIterator(
+ 		    IORegistryEntry::getPlane( plane )));
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	{
++		char sname[32];
++		if (sweet_iolog(sname, sizeof(sname))) {
++			IOLog("IOK %s: children of %s in %.32s\n", sname, entry->getName(), plane);
++		}
++	}
++#endif
+ 
+ 	return kIOReturnSuccess;
+ }
+@@ -4298,6 +4401,15 @@ is_io_service_open_extended(
+ #endif
+ 		res = service->newUserClient( owningTask, (void *) owningTask,
+ 		    connect_type, propertiesDict, &client );
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		{
++			char sname[32];
++			if (sweet_iolog(sname, sizeof(sname))) {
++				IOLog("IOK %s: open %s type %u -> 0x%x\n", sname,
++				    service->getMetaClass()->getClassName(), connect_type, res);
++			}
++		}
++#endif
+ 
+ 		if (propertiesDict) {
+ 			propertiesDict->release();
+diff --git a/iokit/Kernel/IOWorkLoop.cpp b/iokit/Kernel/IOWorkLoop.cpp
+index 1d93f46..b351f44 100644
+--- a/iokit/Kernel/IOWorkLoop.cpp
++++ b/iokit/Kernel/IOWorkLoop.cpp
+@@ -57,7 +57,34 @@ OSMetaClassDefineReservedUnused(IOWorkLoop, 5);
+ OSMetaClassDefineReservedUnused(IOWorkLoop, 6);
+ OSMetaClassDefineReservedUnused(IOWorkLoop, 7);
+ 
+-enum IOWorkLoopState { kLoopRestart = 0x1, kLoopTerminate = 0x2 };
++/* kLoopThreadNamed is a diagnostic bit, not a loop state: threadMain() is not
++ * entered once per loop - it is re-entered through its own continuation (the
++ * thread_block_parameter() call in the body) on every wakeup - so the
++ * "thread %p running loop %p" line below would otherwise cost one console row
++ * per event-source round.  On the 0134 pull that line was 9042 of 12863 rows,
++ * 70% of the 4 MiB ring, which is why a ring that should hold half an hour
++ * held minutes.  The line exists so a recursive-lock panic names a loop owner,
++ * and one line per owning thread answers that: the bit lives in the same byte
++ * as the two state bits (loopRestart is a bool and ISSETP/SETP/CLRP already
++ * test it as a byte), it is set on the loop's own object so twelve loops each
++ * print once instead of sharing one remembered thread, and it is cleared when
++ * the loop thread exits so a loop that gains a new owner announces it again.
++ *
++ * Because a third bit rides this byte, every reader must go through ISSETP.
++ * Spelled `fFlags & kLoopRestart` the compiler knows the object is a bool, so
++ * `x & 1` is `x != 0` and it emits cbnz: any other bit in the byte then reads
++ * as "restart requested", the event-source scan never completes a pass, and
++ * whichever thread waits on that loop never runs again.  The 0135 image did
++ * exactly that and stopped at its first loop with half a page of console and a
++ * ring that had not reached its first flush; runEventSources() now tests the
++ * restart bit through ISSETP like kLoopTerminate next to it (one load for
++ * both), and tools/tests/test-mh2lm-workloop-log.py compiles both spellings to
++ * keep the trap out. */
++enum IOWorkLoopState {
++	kLoopRestart = 0x1,
++	kLoopTerminate = 0x2,
++	kLoopThreadNamed = 0x4
++};
+ static inline void
+ SETP(void *addr, unsigned int flag)
+ {
+@@ -148,6 +175,9 @@ IOWorkLoop::init()
+ 		}
+ 		IOSimpleLockInit(workToDoLock);
+ 		workToDo = false;
++#ifdef SWEET
++		printf("SWEET IOWORKLOOP: workToDo lock %p\n", workToDoLock);
++#endif
+ 	}
+ 
+ 	IOStatisticsRegisterCounter();
+@@ -408,7 +438,7 @@ IOWorkLoop::runEventSources()
+ 
+ 			if (ISSETP(&fFlags, kLoopTerminate)) {
+ 				goto abort;
+-			} else if (fFlags & kLoopRestart) {
++			} else if (ISSETP(&fFlags, kLoopRestart)) {
+ 				more = true;
+ 				break;
+ 			}
+@@ -429,6 +459,17 @@ abort:
+ /* virtual */ void
+ IOWorkLoop::threadMain()
+ {
++#ifdef SWEET
++	/* The recursive-lock panic names a thread; printing the loop's own
++	 * thread here and the touch worker's in ts_thread() lets the panic line
++	 * be matched against a known owner instead of an anonymous pointer.
++	 * Once per owning thread, not once per wakeup - see kLoopThreadNamed. */
++	if (!ISSETP(&fFlags, kLoopThreadNamed)) {
++		SETP(&fFlags, kLoopThreadNamed);
++		printf("SWEET IOWORKLOOP: thread %p running loop %p\n",
++		    (void *)IOThreadSelf(), this);
++	}
++#endif
+ restartThread:
+ 	do {
+ 		if (!runEventSources()) {
+@@ -456,6 +497,11 @@ restartThread:
+ 	} while (workToDo);
+ 
+ exitThread:
++#ifdef SWEET
++	/* This loop is about to lose the thread the line above named; let a
++	 * replacement thread announce itself instead of inheriting the bit. */
++	CLRP(&fFlags, kLoopThreadNamed);
++#endif
+ 	closeGate();
+ 	thread_t thread = workThread;
+ 	workThread = NULL; // Say we don't have a loop and free ourselves
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 5219fb0..e6c74aa 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -766,6 +766,24 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++//
++//	SWEET: root on a GPT partition of the internal UFS (bsd/dev/sweet_ufs.c)
++//
++	if (strcmp(rdBootVar, "ufsroot0") == 0) {
++		extern int sweet_ufs_rootdev(dev_t *dev);
++		OSSafeReleaseNULL(matching);
++		int ufs_error = sweet_ufs_rootdev(root);
++		if (ufs_error) {
++			panic("IOFindBSDRoot: SWEET UFS root %s unavailable: %d", rdBootVar, ufs_error);
++		}
++		strlcpy(rootName, rdBootVar, rootNameSize);
++		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++		*oflags = 0;
++		goto iofrootx;
++	}
++#endif
++
+ //
+ //	Now check if we are trying to root on a memory device
+ //

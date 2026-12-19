@@ -1,13 +1,23 @@
-# 复制成 local.toml（已被 .gitignore 忽略）可把整个类别指向本地目录；每个子目录是一个模块。
-# 命令行参数（--local、--local-drivers、…）优先于这个文件。
-[local]
-# drivers = "~/src/drivers"
-# kits    = "~/src/kits"
+# Copy to local.toml (git-ignored) to point feeds at local checkouts for offline builds.
+# CLI overrides (--local-xnu, --local-bearssl, etc.) take precedence over this file.
 
-# 构建输入（IPSW、UEFI 树、DTB 等）不写在这里：那是 UniXNU 检出目录里的 unixnu.local.toml，
-# 字段说明见 https://unixnu.com/reference/configuration#local-build-inputs 。
-# 本项目实际用到的输入：
-#   device   = "../UniXNU-mh2lm"
-#   uefi     = "../../ref/aloha-mh2lm"
-#   dtb      = "<uefi-checkout/DeviceTreeBlob/Android/android-mh2lm.dtb>"
-#   ipsw     = "~/work1/ipsw/iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw"
+[[source]]
+kind = "refer"
+name = "xnu"
+local = "../../scratch/xnu-8796"
+
+[[source]]
+kind = "refer"
+name = "bearssl-mirror"
+local = "../bearssl-mh2lm-mirror"
+
+[[source]]
+kind = "refer"
+name = "hakios-metal"
+local = "../hakios-metal"
+
+# Local build inputs (IPSW, UEFI tree, stock DTB) live in UniXNU's unixnu.local.toml:
+#   device = "../UniXNU-mh2lm"
+#   uefi   = "../aloha-mh2lm"
+#   dtb    = "<uefi-checkout>/Platforms/SurfaceDuo1Pkg/Device/lg-mh2lm/DeviceTreeBlob/Android/android-mh2lm.dtb"
+#   ipsw   = "~/work1/ipsw/iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw"

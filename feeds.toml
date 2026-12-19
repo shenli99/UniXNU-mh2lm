@@ -1,0 +1,61 @@
+# Pinned external open-source feeds for LG G8X ThinQ (mh2lm, Qualcomm SM8150).
+#
+# Per UniXNU policy, upstream Apple Open Source trees, BearSSL, and hakios-metal
+# are NOT copied into this repository. scripts/stage-oss-sources.py fetches (or
+# uses local overrides for) these exact immutable commits and replays
+# patches/xnu/series and patches/hakios-metal/ cleanly on top.
+
+[[source]]
+name = "xnu"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/xnu.git"
+ref = "xnu-8796.141.3"
+commit = "1b191cb58250d0705d8a51287127505aa4bc0789"
+darwin = "22.6.0"
+version = "8796.141.3"
+
+[[source]]
+name = "libpthread"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/libpthread.git"
+ref = "libpthread-514.100.2"
+commit = "a6c70ca0e544347a0377babf748f831577ec24f9"
+
+[[source]]
+name = "hfs"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/hfs.git"
+ref = "hfs-627.100.6"
+commit = "31d5ec238dfab485e78a9a30b8b92d13e8914f03"
+
+[[source]]
+name = "IOHIDFamily"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/IOHIDFamily.git"
+ref = "IOHIDFamily-1915.140.3"
+commit = "2365347f5147a1e2a46de21acd08d27fe0906e85"
+
+[[source]]
+name = "bearssl-mirror"
+kind = "refer"
+# Mirror of the 30-file BearSSL subset (upstream commit 7bea48e5e850ab4cafbe68d3765cdaba13a86d6f,
+# MIT license; mirrored because www.bearssl.org intermittently returns HTTP 502).
+git = "https://github.com/shenli99/bearssl-mh2lm-mirror.git"
+ref = "main"
+commit = "48f9ebc5de5299ead582b69c34dc18a817ea1c69"
+
+[[source]]
+name = "hakios-metal"
+kind = "refer"
+# Native Adreno A6xx Metal plugin (MIT); MH2LM Adreno 640 & iOS 16.7.16 delta lives in
+# patches/hakios-metal/0001-mh2lm-adreno640-and-ios16-bundle.patch.
+git = "https://github.com/oosexgang/hakios-metal.git"
+ref = "main"
+commit = "9d52b5142542a253b7263a0d7889ad278e5c7693"
+
+[[source]]
+name = "darwin-xnu-build"
+kind = "refer"
+git = "https://github.com/blacktop/darwin-xnu-build.git"
+ref = "main"
+commit = "663906528d1cd5ea8fde7de6f16de73db9511549"

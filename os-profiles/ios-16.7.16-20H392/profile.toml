@@ -1,0 +1,55 @@
+# iOS 16.7.16 (20H392) local OS profile for LG G8X ThinQ (mh2lm).
+#
+# Target: iOS 16.7.16 (build 20H392), Darwin 22.6.0, monolithic 16 KiB xnu-8796.141.3.
+# Identity: iPhone X (iPhone10,3 / D22AP).
+#
+# Upstream UniXNU does not ship an iOS 16 profile because Apple never published
+# xnu-8796.142.1 (so stock-kernelcache prelink cannot pair with xnu-8796.141.3).
+# mh2lm solves this with a 16 KiB monolithic xnu-8796.141.3 kernel embedding
+# libpthread-514.100.2, hfs-627.100.6, IOHIDFamily-1915.140.3, BearSSL, and
+# native SM8150 C++ ADT drivers (see DEVIATIONS.md and patches/xnu/README.md).
+
+[os]
+name = "ios-16.7.16-20H392"
+darwin = "22.6.0"
+xnu_version = "8796.141.3"
+xnu_revision = "1b191cb58250d0705d8a51287127505aa4bc0789"
+page_size = 16384
+monolithic = true
+
+[ipsw]
+url = "https://updates.cdn-apple.com/2025FallFCS/fullrestores/122-77006/1158E502-D76D-4226-AA06-ED5E30CD1111/iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw"
+product = "iPhone10,3"
+version = "16.7.16"
+build = "20H392"
+device_class = "d22ap"
+chip_id = 0x8015
+board_id = 6
+fetch = ["KernelCache", "DeviceTree"]
+
+[ipsw.sha256]
+"kernelcache.release.iphone10b" = "2d6a13d040aaf87cec09bb6906d43e9bd8cea951e43d1aa1cd62707dfdc5aaec"
+"DeviceTree.d22ap.im4p" = "480e8b0888949b4128b7aa2cd254497581c69e1bafa596a760b2fa955a8a6368"
+
+[adt.root.string]
+model = "iPhone10,3"
+target-type = "D22"
+compatible = "D22AP"
+
+[adt.product.string]
+product-name = "iPhone X"
+product-description = "iPhone X"
+artwork-device-idiom = "phone"
+artwork-display-gamut = "sRGB"
+compatible-device-fallback = "iPhone9,2"
+graphics-featureset-class = "APPLE4"
+graphics-featureset-fallbacks = "APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0"
+wifi-chipset = "4357"
+baseband-chipset = "mav17"
+
+[adt.product.u32]
+artwork-device-subtype = 2436
+artwork-scale-factor = 3
+device-perf-memory-class = 4
+oled-display = 1
+thin-bezel = 1

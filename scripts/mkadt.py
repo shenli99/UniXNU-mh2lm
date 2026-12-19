@@ -7,7 +7,7 @@ per-board profile).
 
 Usage:  mkadt.py OUT.adt [--device sweet|guacamole] [--dump] [--qemu] [--highmem]
 """
-import hashlib, os, struct, sys, zlib
+import hashlib, os, struct, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adt      # noqa: E402
@@ -29,7 +29,7 @@ BOOT_MANIFEST_HASH = hashlib.sha384(b'sweet boot manifest').digest()
 # an Apple artifact (kept out of git): extract it from the IPSW with
 #   tools/remotezip.py URL DeviceTree.d22ap.im4p DIR
 #   ipsw img4 im4p extract DIR/Firmware/all_flash/DeviceTree.d22ap.im4p -o d22ap.adt
-D22AP_ADT = os.environ.get('UNIXNU_D22AP_ADT', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'base-d22ap.adt'))
+D22AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../research/ipsw-x/d22ap.adt')
 
 
 def d22ap_product(path=D22AP_ADT):
@@ -56,46 +56,9 @@ def node(name, props=(), children=()):
     return n
 
 
-def empty_nvram_proxy():
-    """CHRP NVRAM proxy that UniXNU's ArmDTPlatform requires on /chosen.
-
-    ArmDTPlatform::configure() refuses to start with "hasNVRAMProxy" == false, so
-    /chosen must carry nvram-bank-size + a formatted nvram-proxy-data bank. This
-    is UniXNU's own encoder (scripts/unixnu/devicetree.py: empty_nvram_proxy):
-    a 8192-byte image whose first bank headers are 'nvram', 'common' and 'free'.
-    """
-    def header(name, size):
-        raw = bytearray(struct.pack('<BBH12s', 0x70, 0, size // 16, name))
-        checksum = sum(raw)
-        while checksum > 255:
-            checksum = (checksum & 255) + (checksum >> 8)
-        raw[1] = checksum
-        return raw
-
-    image = bytearray(8192)
-    image[:16] = header(b'nvram', 32)
-    image[32:48] = header(b'common', 16 + 2048)
-    free_at = 32 + 16 + 2048
-    image[free_at:free_at + 16] = header(b'free', len(image) - free_at)
-    struct.pack_into('<I', image, 16, zlib.adler32(image[20:]))
-    return [('nvram-bank-size', u32(len(image))),
-            ('nvram-bank-count', u32(1)),
-            ('nvram-current-bank', u32(0)),
-            ('nvram-proxy-data', bytes(image))]
-
-
-def build(seed=None, qemu=False, highmem=False, device='sweet', dram_size=None, owned_memory_size=None,
-          gic_node='intc', ramdisk_slot=False):
+def build(seed=None, qemu=False, highmem=False, device='sweet', dram_size=None):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py).
-    dram_size overrides the profile's kernel RAM size (e.g. 0x180000000 on an 8 GB guacamole).
-    owned_memory_size emits /chosen/darwinboot-memory-size for the contiguous kernel window.
-    gic_node names the GIC under /arm-io: 'intc' for UniXNU's ArmCpu (4K line), 'gic' for the
-    sweet/guacamole 16K kernel (pe_fiq.c with HAS_GIC_V3 reads /arm-io/gic).
-    ramdisk_slot adds an empty /chosen/memory-map RAMDisk = <0 0>; DarwinBoot fills it with the
-    address and size of the entry's initrd and refuses an initrd without the slot."""
-    if owned_memory_size is not None and (
-            not 0x10000000 <= owned_memory_size <= 0x200000000 or owned_memory_size & 0x1FFFFF):
-        raise SystemExit('owned-memory-size must be 256 MiB..8 GiB in 2 MiB steps')
+    dram_size overrides the profile's kernel RAM size (e.g. 0x180000000 on an 8 GB guacamole)."""
     dev = devices.get(device)
     phys_base, mem_size = (dev['high_phys_base'], dev['high_mem_size']) if highmem else (dev['phys_base'], dev['mem_size'])
     if dram_size is not None:
@@ -113,7 +76,6 @@ def build(seed=None, qemu=False, highmem=False, device='sweet', dram_size=None, 
         ph(),
         ('dram-base', u64(phys_base)),
         ('dram-size', u64(mem_size)),
-        *([('darwinboot-memory-size', u64(owned_memory_size))] if owned_memory_size else []),
         ('random-seed', seed),
         ('debug-enabled', u32(1)),
         ('firmware-version', cstr('sweet-shim')),
@@ -145,9 +107,7 @@ def build(seed=None, qemu=False, highmem=False, device='sweet', dram_size=None, 
         ('effective-production-status-ap', u32(0)),
         ('certificate-security-mode', u32(1)),
         ('effective-security-mode-sep', u32(1)),
-        # ArmDTPlatform::hasNVRAMProxy() requires these (see empty_nvram_proxy).
-        *empty_nvram_proxy(),
-    ], [node('memory-map', [ph()] + ([('RAMDisk', u64(0, 0))] if ramdisk_slot else [])),
+    ], [node('memory-map', [ph()]),
         # Local boot policy (kern_csr.c): SIP relaxed like `csrutil disable`
         # (lp-sip0: untrusted kexts, unrestricted FS, task_for_pid, kernel
         # debugger, dtrace, nvram), lp-sip1: unauthenticated (unsealed) root.
@@ -184,17 +144,21 @@ def build(seed=None, qemu=False, highmem=False, device='sweet', dram_size=None, 
     cpus = node('cpus', [ph(), ('#address-cells', u32(1)),
                          ('#size-cells', u32(0))], cpu_nodes)
 
-    # ArmCpu (drivers/ArmCpu: mapGic) looks the GIC up as /arm-io/intc, like the sheng ADT. As 'gic' the
-    # lookup failed, ArmCpu never registered the boot CPU, ml_set_max_cpus() was never called and
-    # kperf_init_early() waited for ever in ml_wait_max_cpus() (2026-10-31 bisection). xnu's pe_fiq.c
-    # reads /arm-io/gic only with HAS_GIC_V3, which the BCM2837 config does not set; the 16K
-    # sweet-line kernel (MACHINE_CONFIG=MH2LM) sets it, so that build needs --gic-node gic.
-    gic = node(gic_node, [
+    gic = node('gic', [
         ph(),
-        ('compatible', cstr('arm,gic-v3')),
+        # 'sweet,gicv3' is the driver personality (GenericInterruptController);
+        # the arm binding stays so the node describes standard hardware.
+        ('compatible', cstr('sweet,gicv3') + cstr('arm,gic-v3')),
         ('interrupt-controller', b''),
+        # Device interrupt specifiers, three cells <INTID TYPE FLAGS>:
+        # the interrupt number comes first because IOInterruptController
+        # takes the vector number from the first cell; TYPE is 0 (SPI) or 1
+        # (PPI), FLAGS are the usual IRQ_TYPE_* values.
+        ('#interrupt-cells', u32(3)),
         ('virtual-timer-intid', u32(vtimer_intid)),
         ('reg', u64(gicd - SOC_BASE, gicd_size, gicr - SOC_BASE, gicr_size)),
+        # Redistributor window kept independent of the reg cell order.
+        ('redistributor', u64(gicr - SOC_BASE, gicr_size)),
     ])
     arm_io = node('arm-io', [
         ph(),
@@ -241,9 +205,6 @@ def build(seed=None, qemu=False, highmem=False, device='sweet', dram_size=None, 
     # as a plain plist instead of decrypting it with the effaceable key.
     defaults = node('defaults', [ph(), ('no-effaceable-storage', u32(1))])
 
-    # ArmDTPlatform::configure() requires /options to exist (it only checks presence).
-    options = node('options', [ph()])
-
     # MobileGestalt HomeButtonType = IODeviceTree:/buttons home-button-type
     # (D22AP: 2, no Home button; absent = 0 = Home-button device).
     buttons = node('buttons', [
@@ -269,7 +230,7 @@ def build(seed=None, qemu=False, highmem=False, device='sweet', dram_size=None, 
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, options, cpus, arm_io, fbcon, buttons] + product + ([] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([] if qemu else [ufs]))
 
 
 if __name__ == '__main__':
@@ -282,12 +243,6 @@ if __name__ == '__main__':
     ap.add_argument('--highmem', action='store_true', help='kernel RAM from the upper DDR bank (phone default)')
     ap.add_argument('--dram-size', type=lambda s: int(s, 0), default=None,
                     help='override the kernel RAM size, e.g. 0x180000000 for an 8 GB guacamole')
-    ap.add_argument('--owned-memory-size', type=lambda s: int(s, 0), default=None,
-                    help='DarwinBoot contiguous window in bytes (256 MiB..8 GiB, 2 MiB steps)')
-    ap.add_argument('--gic-node', default='intc', choices=('intc', 'gic'),
-                    help="GIC node name under /arm-io: intc (UniXNU ArmCpu, 4K) or gic (sweet-line 16K kernel)")
-    ap.add_argument('--ramdisk-slot', action='store_true',
-                    help='empty /chosen/memory-map RAMDisk for DarwinBoot to fill (boot with rd=md0)')
     ap.add_argument('--dump', action='store_true')
     args = ap.parse_args()
     if args.dump and os.path.exists(args.out):
@@ -298,9 +253,7 @@ if __name__ == '__main__':
         adt.dump(adt.parse(blob)[0])
         print(f'{args.out}: {len(blob)} bytes (existing file, not rebuilt)', file=sys.stderr)
         sys.exit(0)
-    root = build(qemu=args.qemu, highmem=args.highmem, device=args.device,
-                 dram_size=args.dram_size, owned_memory_size=args.owned_memory_size,
-                 gic_node=args.gic_node, ramdisk_slot=args.ramdisk_slot)
+    root = build(qemu=args.qemu, highmem=args.highmem, device=args.device, dram_size=args.dram_size)
     blob = adt.serialize(root)
     open(args.out, 'wb').write(blob)
     if args.dump:
